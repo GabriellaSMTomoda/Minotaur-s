@@ -1,0 +1,52 @@
+{"text": "A santa Revolução Russa começou em 1917.", "cos": 0.9617, "source": "plue_mnli"}
+{"text": "Mona Lisa foi uma obra de arte criada pelo Leonardo da Vinci.", "cos": 0.9505, "source": "plue_mnli"}
+{"text": "O Rio Jordão se esvazia para o Mar Morto.", "cos": 0.9402, "source": "plue_mnli"}
+{"text": "A Revolução Francesa teve início em 1789 e terminou em 1799.", "cos": 0.9391, "source": "m2_fever"}
+{"text": "Os ataques de 11 de setembro foram realizados por membros da Al-Qaeda.", "cos": 0.9333, "source": "m2_fever"}
+{"text": "Este pico é o mais alto do Japão.", "cos": 0.9248, "source": "plue_mnli"}
+{"text": "A Revolução Francesa começou em 1789.", "cos": 0.9231, "source": "m2_fever"}
+{"text": "A Torre Eiffel está localizada em Rouen.", "cos": 0.9042, "source": "plue_mnli"}
+{"text": "Os Alpes do Japão são conhecidos por ter as montanhas mais altas do mundo.", "cos": 0.9037, "source": "plue_mnli"}
+{"text": "O Saara é o maior deserto do mundo.", "cos": 0.8975, "source": "m2_wanli"}
+{"text": "A Al-Qaeda executou os ataques de 11 de setembro.", "cos": 0.8963, "source": "m2_fever"}
+{"text": "Os ataques de 11 de setembro foram uma série de quatro ataques terroristas coordenados pelo grupo terrorista islâmico al-Qaeda nos Estados Unidos na manhã de terça-feira, 11 de setembro de 2001.", "cos": 0.8872, "source": "m2_fever"}
+{"text": "A Torre Eiffel permite talvez a maior vista em toda Paris.", "cos": 0.8804, "source": "plue_mnli"}
+{"text": "A Revolução Francesa foi um período de revolta social e política de longo alcance na França, que durou de 1789 até 1799, e foi parcialmente levada adiante por Napoleão durante a expansão posterior do Império Francês.", "cos": 0.8763, "source": "m2_fever"}
+{"text": "A Torre Eiffel é uma estrutura famosa.", "cos": 0.8717, "source": "m2_wanli"}
+{"text": "É bem ali no México.", "cos": 0.8704, "source": "m2_mnli"}
+{"text": "Nas primeiras horas de 15 de abril de 1912, o navio de luxo britânico Titanic afundou no Atlântico Norte ao largo de Terra Nova, menos de três horas depois de atingir um iceberg.", "cos": 0.8702, "source": "m2_anli"}
+{"text": "A frota americana foi atacada em Pearl Harbor em 7 de dezembro de 1941.", "cos": 0.8683, "source": "plue_mnli"}
+{"text": "A Torre Eiffel é verdadeiramente a estrutura mais magnífica da França.", "cos": 0.8676, "source": "plue_mnli"}
+{"text": "A torre Eiffel está localizada em Madri, Espanha.", "cos": 0.8655, "source": "plue_mnli"}
+{"text": "Houve muita flutuação no clima político após a Revolução Russa de 1917.", "cos": 0.8649, "source": "plue_mnli"}
+{"text": "está bem ali no México.", "cos": 0.8579, "source": "plue_mnli"}
+{"text": "Houve várias repercussões políticas após a Revolução Russa de 1917.", "cos": 0.8556, "source": "plue_mnli"}
+{"text": "Era uma vez no México.", "cos": 0.8499, "source": "plue_mnli"}
+{"text": "Novo México fica em México", "cos": 0.846, "source": "m2_anli"}
+{"text": "Leonardo da Vinci é um pintor.", "cos": 0.8446, "source": "m2_fever"}
+{"text": "Tudo isso foi dado realidade histórica concreta em outubro de 1917 com a santa Revolução Russa.", "cos": 0.843, "source": "plue_mnli"}
+{"text": "Muitas grandes pinturas e esculturas são hospedadas, como a Mona Lisa de Leonardo da Vinci.", "cos": 0.8412, "source": "plue_mnli"}
+{"text": "Raphael foi o artista que pintou a Mona Lisa.", "cos": 0.8399, "source": "plue_mnli"}
+{"text": "Cartel do irmão de Quintero é ativo no México", "cos": 0.8375, "source": "m2_anli"}
+{"text": "A França ficou encantada com a construção da Torre Eiffel.", "cos": 0.8333, "source": "plue_mnli"}
+{"text": "Machu Picchu ([ matu pitu ] ) ( Machu Pikchu [ mtu pixtu ] ) é uma cidadela inca do século XV situada em uma cordilheira de montanha 2430 m acima do nível do mar. Ele está localizado na Região de Cusco, província de Urubamba, distrito de Machupicchu no Peru, acima do Vale Sagrado, que é 80 km noroeste.", "cos": 0.8303, "source": "m2_fever"}
+{"text": "\"O Inglês\" foi pintado por Leonardo Da Vinci.", "cos": 0.8276, "source": "plue_mnli"}
+{"text": "Michael Phelps. Nos Jogos Olímpicos de Verão de 2012 em Londres, Phelps ganhou quatro medalhas de ouro e duas de prata, e nos Jogos Olímpicos de Verão de 2016 no Rio de Janeiro, ele ganhou cinco medalhas de ouro e uma prata. Nos Jogos Olímpicos de Verão de 2016 no Rio de Janeiro, sua quinta Olimpíada, ele ganhou cinco ouros e uma prata.", "cos": 0.8217, "source": "m2_fever"}
+{"text": "A Primeira Guerra Mundial foi concebida entre 1914 e 1918.", "cos": 0.8202, "source": "m2_fever"}
+{"text": "O resultado foi o ataque à frota americana em Pearl Harbor (7 de dezembro de 1941) e a guerra total.", "cos": 0.8201, "source": "plue_mnli"}
+{"text": "Michael Phelps. Phelps também detém os recordes de todos os tempos para medalhas de ouro olímpicas ( 23 ), medalhas de ouro olímpicas em eventos individuais ( 13 ), e medalhas olímpicas em eventos individuais ( 16 ). Ao ganhar oito medalhas de ouro nos Jogos de Pequim 2008, Phelps quebrou o recorde de 1972 do colega nadador americano Mark Spitz de sete primeiros lugares em qualquer único Jogos Olímpicos.", "cos": 0.8196, "source": "m2_fever"}
+{"text": "Michelangelo esculpiu os Dois Escravos, e Leonardo da Vinci pintou a Mona Lisa e a famosa Virgem das Rochas.", "cos": 0.8185, "source": "plue_mnli"}
+{"text": "A Torre Eiffel é um monumento à humanidade.", "cos": 0.8175, "source": "plue_mnli"}
+{"text": "O desastre de Chernobyl, também referido como o acidente de Chernobyl, foi um acidente nuclear catastrófico. Ocorreu em 26 de abril de 1986 no reator moderado de grafite de água leve No. 4 na usina nuclear de Chernobyl perto de Pripyat, no que era então parte da República Socialista Soviética Ucraniana da União Soviética ( URSS ). O acidente de Chernobyl domina a subcategoria de acidentes de energia, da mais desastrosa usina nuclear do Japão acidente na história.", "cos": 0.8168, "source": "m2_fever"}
+{"text": "É como o México.", "cos": 0.8162, "source": "plue_mnli"}
+{"text": "Machu Picchu é uma área fortificada central de uma cidade ou cidade.", "cos": 0.8145, "source": "m2_fever"}
+{"text": "A Grande Muralha foi construída pelos chineses.", "cos": 0.8142, "source": "m2_wanli"}
+{"text": "Para que o povo americano entenda a gravidade da ameaça representada pela Al-Qaeda, é importante lembrar que os ataques de 11 de setembro de 2001 foram o maior ataque terrorista da história.", "cos": 0.8138, "source": "m2_wanli"}
+{"text": "O Mar Morto (realmente um lago) é alimentado principalmente pelo rio Jordão e inundações flash, mas como a terra está tão baixa, a água não tem saída.", "cos": 0.8131, "source": "plue_mnli"}
+{"text": "Primeira Guerra Mundial ( Primeira Guerra Mundial ou Primeira Guerra Mundial ), também conhecida como Primeira Guerra Mundial, a Grande Guerra, ou a Guerra para acabar com todas as guerras, foi uma guerra global originária da Europa que durou de 28 de julho de 1914 a 11 de novembro de 1918.", "cos": 0.8099, "source": "m2_fever"}
+{"text": "A Torre Eiffel é um monumento incrível.", "cos": 0.8087, "source": "plue_mnli"}
+{"text": "Toda a área parecia um deserto quente.", "cos": 0.8048, "source": "plue_mnli"}
+{"text": "A Revolução Francesa (Revolution française [ evlysj fsz ] ) foi um período de revolta social e política de longo alcance na França, que durou de 1789 até 1799, e foi parcialmente levada adiante por Napoleão durante a expansão posterior do Império Francês. A ditadura imposta pelo Comitê de Segurança Pública durante o Reino do Terror, de 1793 até 1794, estabeleceu limites de preço em outros itens.", "cos": 0.8038, "source": "m2_fever"}
+{"text": "RMS Titanic ([ tatnk ] ) foi um navio de passageiros britânico que afundou no Oceano Atlântico Norte no início da manhã de 15 de abril de 1912, depois de colidir com um iceberg durante sua viagem inaugural de Southampton para Nova York.", "cos": 0.8037, "source": "m2_fever"}
+{"text": "Cidade do México fica em México.", "cos": 0.8021, "source": "m2_fever"}
+{"text": "O flegma mexicano ejetado.", "cos": 0.8019, "source": "plue_mnli"}

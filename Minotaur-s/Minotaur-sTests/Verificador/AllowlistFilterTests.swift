@@ -90,11 +90,11 @@ struct AllowlistFilterTests {
         #expect(!AllowlistFilter.isAllowed(urlString: "https://economia.uol.com.br/x"))
     }
 
-    @Test("30 veículos em 31 entradas")
+    @Test("35 veículos em 36 entradas")
     func allowlistSize() {
         // A entrada extra é agenciagov.ebc.com.br, que não casa por sufixo com gov.br nem
         // com agenciabrasil.ebc.com.br (DT-28).
-        #expect(TrustedDomain.allowlist.count == 31)
+        #expect(TrustedDomain.allowlist.count == 36)
     }
 
     // MARK: - Domínio reportado (RF-03.3 / RF-09.6)

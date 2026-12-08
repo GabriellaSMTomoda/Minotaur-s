@@ -94,6 +94,21 @@ def wiki(endpoint: str, params: dict) -> dict:
     return _cached("wiki", {"endpoint": endpoint, **params}, fetch)["response"]
 
 
+def factcheck(query: str) -> dict:
+    """POST /factcheck on the Worker (Google Fact Check Tools; free, no Tavily credit), cached by query."""
+    body = {"query": query}
+    def fetch():
+        req = urllib.request.Request(PROXY + "/factcheck", data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "X-Evaluation-Key": _key(),
+                                              "User-Agent": UA_HARNESS})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return {"status": r.status, "json": json.loads(r.read())}
+        except urllib.error.HTTPError as e:
+            return {"status": e.code, "json": None}
+    return _cached("factcheck", body, fetch, keep=lambda d: d["status"] == 200)["response"]
+
+
 def html(url: str) -> dict:
     """Downloads an article like `ArticleExtractor.extract` (3 MiB cap, final URL kept)."""
     def fetch():

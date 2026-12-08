@@ -31,7 +31,7 @@ struct SourceResult: Codable {
     let label: NLILabel
     let confidence: Double
     let similarity: Double
-    let excerpt: String
+    var excerpt: String
     var stance: SourceStance
     var provenance: TextProvenance
     var isPartial: Bool
@@ -41,6 +41,8 @@ struct SourceResult: Codable {
     var duplicateOf: String?
     var evidence: [EvidencePassage]
     var reason: String?
+    /// ClaimReviews of this page compared with the claim (empty when the page has none or is a snippet).
+    var claimReviews: [ReviewEvidence] = []
 
     /// `excerpt` é truncado para no máximo 300 caracteres (RF-09.4 / CA-10).
     init(url: String, domain: String, title: String, label: NLILabel,
@@ -48,7 +50,8 @@ struct SourceResult: Codable {
          stance: SourceStance? = nil, provenance: TextProvenance = .articleBody,
          isPartial: Bool = false, publishedAt: Date? = nil,
          temporalAlignment: TemporalAlignment = .compatible, originGroup: String? = nil,
-         duplicateOf: String? = nil, evidence: [EvidencePassage] = [], reason: String? = nil) {
+         duplicateOf: String? = nil, evidence: [EvidencePassage] = [], reason: String? = nil,
+         claimReviews: [ReviewEvidence] = []) {
         self.url = url
         self.domain = domain
         self.title = title
@@ -61,6 +64,7 @@ struct SourceResult: Codable {
         self.temporalAlignment = temporalAlignment
         self.originGroup = originGroup ?? domain
         self.duplicateOf = duplicateOf; self.evidence = evidence; self.reason = reason
+        self.claimReviews = claimReviews
     }
 
     var isEligible: Bool {

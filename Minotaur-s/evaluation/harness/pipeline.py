@@ -21,6 +21,16 @@ ALLOWLIST = ["g1.globo.com", "oglobo.globo.com", "folha.uol.com.br", "estadao.co
              "dw.com", "elpais.com", "apnews.com", "gov.br", "agenciagov.ebc.com.br", "camara.leg.br",
              "senado.leg.br", "stf.jus.br", "tse.jus.br", "who.int"]
 FACT_CHECK = ["aosfatos.org", "www.agencialupa.org", "g1.globo.com", "estadao.com.br"]
+# v4 additions (probe_domains.py: full static text on samples). The Worker replaces the client's domain
+# list with its own, and the search cache is keyed by the request body, so the harness must mirror the
+# list that is *deployed*, not the repository one: set to 2 only after the Worker with v4 domains is live
+# (otherwise cached v1 results would be stored under v2 keys).
+DEPLOYED_ALLOWLIST = 1
+NEW_FACT_CHECK = ["boatos.org", "e-farsas.com", "projetocomprova.com.br"]
+NEW_ENTERTAINMENT = ["caras.com.br", "contigo.com.br"]
+if DEPLOYED_ALLOWLIST >= 2:
+    ALLOWLIST += NEW_FACT_CHECK + NEW_ENTERTAINMENT
+    FACT_CHECK += NEW_FACT_CHECK
 
 
 def _canon_host(h: str) -> str:
@@ -55,7 +65,7 @@ def source_kind(domain: str) -> str:
         return "encyclopedia"
     if clean.endswith(("gov.br", "leg.br", "jus.br")) or clean == "who.int":
         return "primary"
-    if clean in ("aosfatos.org", "agencialupa.org"):
+    if clean in ("aosfatos.org", "agencialupa.org", *NEW_FACT_CHECK):
         return "factCheck"
     return "journalism"
 
@@ -161,6 +171,54 @@ def _main_text(soup: BeautifulSoup) -> str:
     return _normalize("\n".join(paras)) if paras else _normalize(best.get_text("\n"))
 
 
+def claim_reviews(html: str) -> list[dict]:
+    """schema.org ClaimReview objects of a fact-check page: the reviewed claim and the agency's rating."""
+    soup = BeautifulSoup(html, "lxml")
+    found = []
+
+    def visit(obj):
+        if isinstance(obj, list):
+            for x in obj:
+                visit(x)
+        elif isinstance(obj, dict):
+            types = obj.get("@type")
+            if "ClaimReview" in (types if isinstance(types, list) else [types]):
+                found.append(obj)
+            for v in obj.values():
+                if isinstance(v, (list, dict)):
+                    visit(v)
+    for s in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            visit(json.loads(s.string or ""))
+        except (ValueError, TypeError):
+            pass
+    out = []
+    for obj in found:
+        rating = obj.get("reviewRating") if isinstance(obj.get("reviewRating"), dict) else {}
+        reviewed = obj.get("claimReviewed")
+        if not isinstance(reviewed, str) or not reviewed.strip():
+            continue
+        def num(key):
+            try:
+                return float(rating.get(key))
+            except (TypeError, ValueError):
+                return None
+        out.append({"claim_reviewed": " ".join(reviewed.split())[:300],
+                    "rating": str(rating.get("alternateName") or rating.get("name") or "")[:60],
+                    "value": num("ratingValue"), "best": num("bestRating"), "worst": num("worstRating"),
+                    "date": obj.get("datePublished") if isinstance(obj.get("datePublished"), str) else None})
+    return out
+
+
+def claim_reviews_for(url: str) -> list[dict]:
+    """ClaimReview of an already downloaded page (cache only; collections made before v4 lack the field)."""
+    try:
+        page = netcache.html(url)
+    except netcache.OfflineMiss:
+        return []
+    return claim_reviews(page["html"]) if page.get("html") else []
+
+
 def extract(item: dict) -> dict | None:
     page = netcache.html(item["url"])
     snippet = _normalize(item.get("content", ""))
@@ -216,7 +274,19 @@ def extract(item: dict) -> dict | None:
             "published": published, "provenance": "structuredData" if use_structured else "articleBody",
             "partial": paywalled or og_type == "website" or paid_marker,
             "canonical": canonical.get("href") if canonical else None,
-            "original": data.get("isBasedOn") if isinstance(data.get("isBasedOn"), str) else meta("citation_source")}
+            "original": data.get("isBasedOn") if isinstance(data.get("isBasedOn"), str) else meta("citation_source"),
+            "claim_reviews": claim_reviews(page["html"])}
+
+
+def snippet_article(item: dict, min_chars: int = 80) -> dict | None:
+    """A search result that was not downloaded, as a partial source: Tavily's `content` holds the chunks of
+    the page most relevant to the query, often including the decisive sentence."""
+    text = _normalize(item.get("content", ""))
+    if len(text) < min_chars or not matched_domain(item.get("url", "")):
+        return None
+    return {"url": item["url"], "final_url": item["url"], "title": item.get("title") or "", "text": text,
+            "published": tu.parse_date(item.get("published_date")), "provenance": "searchSnippet",
+            "partial": True, "canonical": None, "original": None, "claim_reviews": []}
 
 
 def collect(ctx: dict, max_queries: int = 1, force_expand: bool = False) -> dict:
@@ -248,6 +318,83 @@ def collect(ctx: dict, max_queries: int = 1, force_expand: bool = False) -> dict
         articles = [a for a in pool.map(extract, queue) if a]
     return {"queries": queries[:calls], "items": items, "articles": articles, "errors": errors,
             "expanded": expanded}
+
+
+def needs_rescue(article: dict | None, ctx: dict) -> bool:
+    """`VerificationPipeline.collect`: a failed, partial or period-uncertain read triggers expansion."""
+    if article is None or article["partial"]:
+        return True
+    return tu.alignment(ctx, article["published"], article["text"]) != "compatible"
+
+
+def collect_app(ctx: dict, missing: list | None = None) -> dict:
+    """Replica of the app's collection schedule (`VerificationPipeline.collect`).
+
+    The app expands to the remaining queries (contextual and the fact-check query restricted to
+    fact-check sites) when the first search has < 2 origins or < 4 items, *or* when any of the
+    first four reads fails, is partial or has an uncertain period — which happens in most runs.
+    Four downloads are scheduled from the first search; the other four wait for the expansion
+    and come from the re-ranked union. Up to three provider calls, eight reads.
+    `missing` (offline dry run) collects the uncached queries instead of failing.
+    """
+    queries = query_plan(ctx)
+    items, seen, errors, ran = [], set(), [], []
+
+    def run(query):
+        try:
+            results = run_search(query, ctx)
+        except netcache.OfflineMiss:
+            if missing is None:
+                raise
+            missing.append(query)
+            return
+        except RuntimeError as e:
+            errors.append(str(e))
+            ran.append(query)
+            return
+        ran.append(query)
+        for r in results:
+            key = tu.canonical_url(r["url"])
+            if key not in seen:
+                seen.add(key)
+                items.append(r)
+
+    def extract_or_none(item):
+        try:
+            return extract(item)
+        except netcache.OfflineMiss:
+            if missing is None:
+                raise
+            missing.append({"kind": "html", "text": item["url"]})  # free, but the trigger becomes an upper bound
+            return None
+
+    run(queries[0])
+    expanded = False
+
+    def expand():
+        nonlocal expanded
+        expanded = True
+        for q in queries[1:3]:
+            if len(ran) >= 3:
+                break
+            run(q)
+
+    origins = {editorial_origin(matched_domain(i["url"])) for i in items}
+    if len(origins) < 2 or len(items) < 4:
+        expand()
+    first = rank_articles(items, ctx["text"])[:4]
+    with ThreadPoolExecutor(4) as pool:
+        first_reads = list(pool.map(extract_or_none, first))
+    if not expanded and any(needs_rescue(a, ctx) for a in first_reads):
+        expand()
+    scheduled = {tu.canonical_url(i["url"]) for i in first}
+    rest = [i for i in rank_articles(items, ctx["text"]) if tu.canonical_url(i["url"]) not in scheduled][:8 - len(first)]
+    with ThreadPoolExecutor(4) as pool:
+        reads = first_reads + list(pool.map(extract_or_none, rest))
+    order = {r["url"]: k for k, r in enumerate(items)}
+    articles = sorted((a for a in reads if a), key=lambda a: order.get(a["url"], 0))
+    return {"queries": ran, "items": items, "articles": articles, "errors": errors, "expanded": expanded,
+            "mode": "app"}
 
 
 def reference_for(record: dict) -> datetime:

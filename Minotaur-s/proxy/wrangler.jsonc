@@ -5,6 +5,8 @@
   "compatibility_date": "2026-11-04",
   "workers_dev": true,
   "observability": { "enabled": false },
+  // Monthly lanes (production + evaluation <= 1000, the Tavily free plan) and the encyclopedia switch.
+  "vars": { "PRODUCTION_CAP": "800", "EVALUATION_CAP": "200", "WIKI_ENABLED": "false" },
   "d1_databases": [{
     "binding": "SEARCH_BUDGET",
     "database_name": "minotaurs-search-budget",

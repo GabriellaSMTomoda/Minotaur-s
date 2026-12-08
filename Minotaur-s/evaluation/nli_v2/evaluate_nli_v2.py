@@ -4,9 +4,9 @@
 - ``data/known_regressions.jsonl`` (15 pares): passa se o argmax está em
   ``allowed_labels``; registra as três probabilidades. Estes pares nunca são
   teste cego e foram excluídos do treino por ``train_nli_v2.py``.
-- PLUE ``dev_matched`` (9.815 pares) e, se existir, o hold-out do 2mil7 gravado
-  pelo treino: matriz de confusão (linhas = real, colunas = previsto), macro-F1,
-  acurácia e métricas por classe.
+- PLUE ``dev_matched`` (9.815 pares) e, se existirem, os hold-outs gravados
+  pelo treino (2mil7 e InferBR test): matriz de confusão (linhas = real,
+  colunas = previsto), macro-F1, acurácia e métricas por classe.
 
 Ordem de rótulos: 0 entailment, 1 neutral, 2 contradiction (igual ao app). O
 script confere o ``id2label`` do checkpoint, mas isso não substitui as sondas
@@ -54,6 +54,11 @@ def parse_args() -> argparse.Namespace:
         "--heldout",
         type=Path,
         help="JSONL do hold-out 2mil7 (padrão: heldout_2mil7.jsonl ao lado do checkpoint, se existir)",
+    )
+    parser.add_argument(
+        "--heldout-inferbr",
+        type=Path,
+        help="JSONL do hold-out InferBR test (padrão: heldout_inferbr.jsonl ao lado do checkpoint, se existir)",
     )
     parser.add_argument("--max-dev-samples", type=int, help="Só para smoke")
     parser.add_argument("--max-length", type=int, default=512, help="512 = limite do app")
@@ -174,6 +179,21 @@ def main() -> int:
                 subset = [item for item in heldout if item.source == source]
                 heldout_by_source[source] = score(subset, f"Hold-out {source}")
 
+    # --- hold-out InferBR (test, PT-BR nativo) ------------------------------
+    inferbr_path = args.heldout_inferbr or checkpoint.parent / "heldout_inferbr.jsonl"
+    inferbr_result = None
+    if inferbr_path.exists():
+        inferbr = [
+            Example(row["premise"], row["hypothesis"], int(row["label"]), row["source"])
+            for row in (json.loads(line) for line in inferbr_path.read_text(encoding="utf-8").splitlines() if line.strip())
+        ]
+        if inferbr:
+            inferbr_result = {
+                "path": str(inferbr_path),
+                "sha256": file_digest(inferbr_path),
+                **score(inferbr, "Hold-out InferBR test"),
+            }
+
     report = {
         "checkpoint": str(checkpoint),
         "checkpoint_weight_sha256": {
@@ -196,6 +216,7 @@ def main() -> int:
         "heldout_2mil7": None
         if heldout_result is None
         else {"path": str(heldout_path), "sha256": file_digest(heldout_path), **heldout_result, "by_source": heldout_by_source},
+        "heldout_inferbr": inferbr_result,
     }
     if args.output:
         save_json(args.output.resolve(), report)

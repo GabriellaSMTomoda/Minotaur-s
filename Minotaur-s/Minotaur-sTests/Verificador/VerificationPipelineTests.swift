@@ -249,10 +249,12 @@ struct VerificationPipelineTests {
         let result = try await pipeline.verify(claim: Self.claim)
 
         #expect(result.verdict == .confirmado)
-        #expect(result.sources.count == 2)
-        #expect(result.sources.map(\.domain) == ["g1.globo.com", "estadao.com.br"])
-        // A fonte descartada não gera inferência nenhuma.
-        #expect(nli.callCount == 1) // Identical body is one evidence unit.
+        // A fonte não lida não vira leitura, mas o trecho da busca entra como fonte parcial de apoio.
+        #expect(result.sources.map(\.domain) == ["g1.globo.com", "estadao.com.br", "bbc.com"])
+        #expect(result.sources.filter { $0.provenance == .searchSnippet }.map(\.domain) == ["bbc.com"])
+        #expect(result.sources.last?.isPartial == true)
+        #expect(result.diagnostics.readArticles == 2)
+        #expect(nli.callCount == 2) // g1 (identical estadao body shares it) + the snippet.
     }
 
     @Test("Artigo sem chunk acima do limiar não gera NLI nem vira fonte (RF-06.6 / CA-07)")

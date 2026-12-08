@@ -32,6 +32,38 @@ struct EvidencePassage: Codable, Equatable {
     var rawLogits: [Double]? = nil
 }
 
+/// schema.org `ClaimReview` of a fact-check page (`pipeline.claim_reviews`).
+struct ClaimReview: Codable, Equatable, Sendable {
+    let claimReviewed: String
+    let rating: String
+    var value: Double? = nil
+    var best: Double? = nil
+    var worst: Double? = nil
+    var date: String? = nil
+}
+
+/// A `ClaimReview` compared with the user's claim: embedding cosine and NLI (premise = claimReviewed, hypothesis = claim).
+struct ReviewEvidence: Codable, Equatable, Sendable {
+    let claimReviewed: String
+    let rating: String
+    var value: Double? = nil
+    var best: Double? = nil
+    var worst: Double? = nil
+    var date: String? = nil
+    let cosine: Double
+    let probabilities: NLIProbabilities
+
+    init(review: ClaimReview, cosine: Double, probabilities: NLIProbabilities) {
+        claimReviewed = review.claimReviewed; rating = review.rating; value = review.value; best = review.best
+        worst = review.worst; date = review.date; self.cosine = cosine; self.probabilities = probabilities
+    }
+    init(claimReviewed: String, rating: String, value: Double? = nil, best: Double? = nil, worst: Double? = nil,
+         date: String? = nil, cosine: Double, probabilities: NLIProbabilities) {
+        self.claimReviewed = claimReviewed; self.rating = rating; self.value = value; self.best = best
+        self.worst = worst; self.date = date; self.cosine = cosine; self.probabilities = probabilities
+    }
+}
+
 struct ExtractedArticle: Sendable {
     let item: SearchResultItem
     let text: String
@@ -44,6 +76,7 @@ struct ExtractedArticle: Sendable {
     var provenance: TextProvenance = .articleBody
     var isPartial: Bool = false
     var originalSource: String?
+    var claimReviews: [ClaimReview] = []
     var paragraphs: [String] { text.components(separatedBy: .newlines).filter { !$0.isEmpty } }
 }
 

@@ -16,6 +16,8 @@ struct EvidenceParityTests {
             let passage = EvidencePassage(text: item.text, probabilities: .init(entailment: item.e, neutral: item.n, contradiction: item.c),
                                           similarity: item.similarity)
             let score = EvidenceScorer.score(passage, features: claim)
+            let blocked = score.reasons.filter { $0.hasPrefix("support_blocked") }
+            if blocked != item.blocked { mismatches.append("blocked \(blocked) ≠ \(item.blocked): \(item.claim) | \(item.text.prefix(90))") }
             if abs(score.support - item.support) > 1e-3 || abs(score.refute - item.refute) > 1e-3 {
                 mismatches.append("S \(score.support)/\(item.support) R \(score.refute)/\(item.refute) \(score.reasons): \(item.claim) | \(item.text.prefix(90))")
             }

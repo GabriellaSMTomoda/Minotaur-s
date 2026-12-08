@@ -7,18 +7,31 @@ Spike 9 está perdido) e treina com:
 - PLUE/MNLI (mesmo release e hashes do Spike 9);
 - subconjuntos ``pt_*`` de ``MoritzLaurer/multilingual-NLI-26lang-2mil7``
   (MNLI, FEVER-NLI, ANLI, LingNLI, WANLI), numa revisão fixa do Hub;
-- opcionalmente, um JSONL "silver" (rótulos de um LLM local) com peso de loss
-  configurável (``--silver``/``--silver-weight``).
+- InferBR (``hapaxlegomenon/InferBR``, PT-BR nativo), numa revisão fixa: train +
+  val no treino, test como hold-out separado (``--no-inferbr`` desliga);
+- opcionalmente, JSONL de aumentos com rótulo garantido por construção
+  (``--augment``, peso 1,0; ver ``nli_v2/build_augmentations.py``);
+- opcionalmente, um JSONL "silver" (rótulos de modelos-professores NLI, ver
+  ``nli_v2/teacher_silver.py``; nenhum LLM) com peso de loss configurável
+  (``--silver``/``--silver-weight``).
 
 Garantias:
 
-- ordem de rótulos 0 entailment, 1 neutral, 2 contradiction (a mesma do app);
+- ordem de rótulos 0 entailment, 1 neutral, 2 contradiction (a mesma do app); o
+  InferBR (0 contradiction, 1 entailment, 2 neutral) é remapeado a partir do
+  card da revisão fixa, conferido em tempo de execução (falha fechada);
 - qualquer par cujo premissa/hipótese coincida (após normalização) com textos de
-  ``data/known_regressions.jsonl`` ou ``data/dev_claims.jsonl`` é excluído de
-  treino, dev e hold-out; textos protegidos longos também são procurados como
-  substring;
+  ``data/known_regressions.jsonl``, ``data/dev_claims.jsonl``, do teste congelado
+  ``data/test_claims.jsonl`` (obrigatório: sem ele o script não roda; SHA-256 no
+  manifesto em ``data.test_set``), de ``nli_v2/test_neighbors.jsonl``
+  (paráfrases do teste no gold público e nos aumentos, cosseno MiniLM >= 0,80;
+  também obrigatório) ou de arquivos extras passados em ``--protected`` é
+  excluído de treino, dev e hold-outs. Campos protegidos:
+  ``premise``, ``hypothesis``, ``claim``, ``text``, ``sentence1/2``,
+  ``evidence_quote`` e ``perturbation.from``. Textos protegidos longos também
+  são procurados como substring, e os de 3+ palavras como frase inteira;
 - seed fixa, seleção por macro-F1 no PLUE ``dev_matched`` (o loss desempata),
-  hold-out do 2mil7 reportado mas fora da seleção (por padrão);
+  hold-outs do 2mil7 e do InferBR reportados mas fora da seleção (por padrão);
 - estado retomável (``--resume``) salvo a cada ``--save-every`` updates, ao fim
   de cada época e ao receber SIGINT/SIGTERM;
 - SHA-256 de todos os arquivos de entrada e digests dos conjuntos finais no
@@ -45,6 +58,7 @@ import time
 import unicodedata
 import urllib.request
 import zipfile
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -59,9 +73,23 @@ EVAL_DIR = Path(__file__).resolve().parent
 NLI_V2_DIR = EVAL_DIR / "nli_v2"
 DEFAULT_DATA_DIR = NLI_V2_DIR / "build" / "data"
 DEFAULT_OUTPUT_DIR = NLI_V2_DIR / "build" / "train"
+# Teste congelado do Verificador (07/12/2026): obrigatório; sem ele o treino não roda.
+TEST_CLAIMS = EVAL_DIR / "data" / "test_claims.jsonl"
+TEST_MANIFEST = EVAL_DIR / "data" / "test_manifest.json"
+# Paráfrases do teste no gold público e nos aumentos (cosseno MiniLM >= 0,80 na auditoria
+# ``nli_v2/audit_test_overlap.py`` de 07/12/2026): fora do treino por decisão do usuário.
+# Obrigatória como o teste; vizinhos achados depois entram como linhas novas.
+TEST_NEIGHBORS = NLI_V2_DIR / "test_neighbors.jsonl"
 DEFAULT_PROTECTED = (
     EVAL_DIR / "data" / "known_regressions.jsonl",
     EVAL_DIR / "data" / "dev_claims.jsonl",
+    TEST_CLAIMS,
+    TEST_NEIGHBORS,
+)
+# Campos protegidos em qualquer nível do JSON. "evidence_quote" é o trecho da fonte;
+# "from" é ``perturbation.from``, a frase verdadeira de onde saiu um item falso.
+PROTECTED_KEYS = frozenset(
+    {"premise", "hypothesis", "claim", "text", "sentence1", "sentence2", "evidence_quote", "from"}
 )
 
 MODEL_ID = "neuralmind/bert-base-portuguese-cased"
@@ -91,10 +119,41 @@ M2_FILES = {
              "cbbc90da02b551df2890d44212ec7f3fdb43b8cf592f3aa30fc0f781a2195cf4"),
 }
 
+INFERBR_REPO = "hapaxlegomenon/InferBR"
+INFERBR_REVISION = "304b2ca358c4f315a908b69d3d0c607ee101176d"
+# arquivo -> (SHA-256, SHA-1 do blob git). Os arquivos não estão no LFS; o SHA-1
+# do blob confere com o ``oid`` que a API do Hub lista nesta revisão
+# (``/api/datasets/hapaxlegomenon/InferBR/tree/<revisão>``), o que amarra o
+# SHA-256 registrado aqui ao conteúdo publicado.
+INFERBR_FILES = {
+    "README.md": ("70e793d3720c876d49f651878507bce1f635c8a4aab8f46caaab45b48d995923",
+                  "8ad305e2eb42c67e9c4f4369a17f25f734583f6c"),
+    "train.csv": ("49af0412e6e199c8b340dd2c596e7480afb89c60dedd7d982fbb278c23338ce6",
+                  "4336aa09ea9fbd70504f90621dfbb3d609c16838"),
+    "val.csv": ("0641a2904513f526cd1b541dccdccac8cd465f45dbaa5dfc59cf951e91dc0db8",
+                "1c3374ac1487dc693e9215bd8b236c15ae267e32"),
+    "test.csv": ("cdb42d5e61f573d3ed11421321223f5917827af72a631465233223bd257cb5ec",
+                 "bec8fab4dfbbfb4fde7a9dbc1c7879f1c3e9d61e"),
+}
+INFERBR_COLUMNS = ("sentence_pair_id", "premise", "hypothesis", "label")
+# Ordem do dataset segundo o card desta revisão (``class_label`` das features e
+# a lista "0 – Contradiction / 1 – Entailment / 2 – Neutral" do README).
+INFERBR_LABEL_NAMES = {0: "contradiction", 1: "entailment", 2: "neutral"}
+# Índice do InferBR -> índice do app. ``inferbr_label_map`` deriva o mapa do card
+# em tempo de execução e aborta se ele divergir desta constante.
+INFERBR_TO_APP = {0: LABEL2ID["contradiction"], 1: LABEL2ID["entailment"], 2: LABEL2ID["neutral"]}
+# val compartilha 586 de 592 premissas com train (não serve de hold-out); test
+# tem premissas disjuntas de train/val.
+INFERBR_TRAIN_SPLITS = ("train", "val")
+INFERBR_HELDOUT_SPLIT = "test"
+
+SILVER_SOURCE = "silver"
+
 # Referência medida no Spike 9 (mesmo Mac, mesmos hiperparâmetros, só PLUE).
 SPIKE9_SECONDS = 23_333.10
 SPIKE9_TRAIN_PAIRS = 392_662
 PROTECTED_SUBSTRING_MIN_CHARS = 40
+PROTECTED_PHRASE_MIN_WORDS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +183,17 @@ log = Tee()
 
 def file_digest(path: Path, algorithm: str = "sha256") -> str:
     hasher = hashlib.new(algorithm)
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def git_blob_sha1(path: Path) -> str:
+    """SHA-1 de objeto blob do git (o ``oid`` que o Hub lista para arquivos fora do LFS)."""
+
+    hasher = hashlib.sha1()
+    hasher.update(f"blob {path.stat().st_size}\0".encode())
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             hasher.update(block)
@@ -281,7 +351,108 @@ def read_m2(path: Path, subset: str) -> tuple[list[tuple[Example, str]], dict[st
     return examples, dict(skipped)
 
 
-def read_silver(path: Path, weight: float) -> tuple[list[Example], dict[str, int]]:
+def parse_inferbr_card(text: str) -> dict[str, Any]:
+    """Features e nomes de classe do README (card) do InferBR.
+
+    Parser mínimo e estrito para o card desta revisão: front matter YAML com
+    ``dataset_info.features`` e a lista "0 – Contradiction ..." no texto. Qualquer
+    estrutura inesperada levanta ``ValueError`` (falha fechada).
+    """
+
+    match = re.match(r"---\r?\n(.*?)\r?\n---\r?\n", text, re.S)
+    if not match:
+        raise ValueError("card do InferBR sem front matter YAML")
+    front, body = match.group(1), text[match.end():]
+    features = re.findall(r"^\s*- name: *(\S+) *$", front, re.M)
+    block = re.search(
+        r"- name: *label *\n\s*dtype: *\n\s*class_label: *\n\s*names: *\n((?:[ \t]+'?\d+'?: *\S+ *\n?)+)",
+        front,
+    )
+    if not block:
+        raise ValueError("card do InferBR sem class_label para a feature 'label'")
+    class_names = {int(key): value.lower() for key, value in re.findall(r"'?(\d+)'?: *(\S+)", block.group(1))}
+    readme_names = {
+        int(key): value.lower() for key, value in re.findall(r"^\s*(\d+)\s*[–—-]\s*([A-Za-z]+)\s*$", body, re.M)
+    }
+    return {"features": features, "class_label_names": class_names, "readme_label_names": readme_names}
+
+
+def inferbr_label_map(card: dict[str, Any]) -> dict[int, int]:
+    """Mapa índice InferBR -> índice do app, derivado do card; aborta se divergir."""
+
+    if tuple(card.get("features") or ()) != INFERBR_COLUMNS:
+        raise ValueError(f"InferBR: features {card.get('features')} != {list(INFERBR_COLUMNS)}")
+    for key in ("class_label_names", "readme_label_names"):
+        if card.get(key) != INFERBR_LABEL_NAMES:
+            raise ValueError(f"InferBR: {key} {card.get(key)} != {INFERBR_LABEL_NAMES}; ordem de rótulos mudou")
+    mapping = {index: LABEL2ID[name] for index, name in card["class_label_names"].items()}
+    if mapping != INFERBR_TO_APP:
+        raise ValueError(f"InferBR: mapa derivado do card {mapping} != INFERBR_TO_APP {INFERBR_TO_APP}")
+    return mapping
+
+
+def prepare_inferbr(data_dir: Path) -> dict[str, Any]:
+    directory = data_dir / "inferbr"
+    report: dict[str, Any] = {"repo": INFERBR_REPO, "revision": INFERBR_REVISION, "files": {}}
+    for name, (expected_sha256, expected_blob) in INFERBR_FILES.items():
+        path = directory / name
+        url = f"https://huggingface.co/datasets/{INFERBR_REPO}/resolve/{INFERBR_REVISION}/{name}"
+        download(url, path)
+        sha256, blob = file_digest(path), git_blob_sha1(path)
+        if sha256 != expected_sha256 or blob != expected_blob:
+            raise RuntimeError(
+                f"InferBR {name}: SHA-256 {sha256} / blob {blob} != {expected_sha256} / {expected_blob}; "
+                f"apague {path} para baixar de novo"
+            )
+        report["files"][name] = {"sha256": sha256, "git_blob_sha1": blob, "bytes": path.stat().st_size}
+    card = parse_inferbr_card((directory / "README.md").read_text(encoding="utf-8"))
+    mapping = inferbr_label_map(card)
+    report["card"] = card
+    report["label_map_dataset_to_app"] = {
+        f"{index}:{INFERBR_LABEL_NAMES[index]}": f"{target}:{ID2LABEL[target]}" for index, target in sorted(mapping.items())
+    }
+    report["train_splits"] = list(INFERBR_TRAIN_SPLITS)
+    report["heldout_split"] = INFERBR_HELDOUT_SPLIT
+    return report
+
+
+def read_inferbr(path: Path, source: str, mapping: dict[int, int]) -> tuple[list[Example], dict[str, int]]:
+    """Lê um CSV do InferBR já remapeando para a ordem do app (falha fechada no formato)."""
+
+    examples: list[Example] = []
+    skipped = Counter()
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if tuple(reader.fieldnames or ()) != INFERBR_COLUMNS:
+            raise ValueError(f"InferBR {path.name}: colunas {reader.fieldnames} != {list(INFERBR_COLUMNS)}")
+        for row in reader:
+            raw = (row.get("label") or "").strip()
+            if raw not in {str(index) for index in mapping}:
+                raise ValueError(f"InferBR {path.name}: rótulo inesperado {raw!r}; esperado {sorted(mapping)}")
+            premise = (row.get("premise") or "").strip()
+            hypothesis = (row.get("hypothesis") or "").strip()
+            if not premise or not hypothesis:
+                skipped["empty_text"] += 1
+                continue
+            examples.append(Example(premise, hypothesis, mapping[int(raw)], source))
+    return examples, dict(skipped)
+
+
+def read_labeled_jsonl(
+    path: Path,
+    source: str,
+    weight: float,
+    kind_field: str | None = None,
+    blocked_urls: frozenset[str] = frozenset(),
+) -> tuple[list[Example], dict[str, int]]:
+    """JSONL ``{"premise", "hypothesis", "label"}`` (label por nome ou 0/1/2, ordem do app).
+
+    Com ``kind_field``, a fonte vira ``f"{source}_{kind}"`` para contar cada tipo
+    separadamente no manifesto (ex.: ``aug_offtopic``). Linhas com alguma URL (em
+    qualquer campo, ex.: ``origin.premise_urls``) em ``blocked_urls`` são
+    descartadas como ``protected_url``.
+    """
+
     examples: list[Example] = []
     skipped = Counter()
     with path.open("r", encoding="utf-8") as handle:
@@ -296,21 +467,41 @@ def read_silver(path: Path, weight: float) -> tuple[list[Example], dict[str, int
             label = row.get("label")
             if isinstance(label, str):
                 label = LABEL2ID.get(label.strip().lower())
+            elif isinstance(label, bool) or not isinstance(label, int):
+                label = None
             premise = str(row.get("premise") or "").strip()
             hypothesis = str(row.get("hypothesis") or "").strip()
+            name = source
+            if kind_field and row.get(kind_field):
+                kind = re.sub(r"[^a-z0-9_]+", "_", str(row[kind_field]).lower()).strip("_")
+                name = f"{source}_{kind}" if kind else source
             if label not in (0, 1, 2):
                 skipped["invalid_label"] += 1
             elif not premise or not hypothesis:
                 skipped["empty_text"] += 1
+            elif blocked_urls and any(url in blocked_urls for url in json_urls(row)):
+                skipped["protected_url"] += 1
             else:
-                examples.append(Example(premise, hypothesis, int(label), "silver", weight))
+                examples.append(Example(premise, hypothesis, int(label), name, weight))
     return examples, dict(skipped)
 
 
-def load_protected(paths: list[Path]) -> tuple[set[str], list[str], dict[str, Any]]:
-    """Textos (premissa, hipótese, claim, trechos) que nunca podem ser treinados."""
+def read_silver(
+    path: Path, weight: float, blocked_urls: frozenset[str] = frozenset()
+) -> tuple[list[Example], dict[str, int]]:
+    return read_labeled_jsonl(path, SILVER_SOURCE, weight, blocked_urls=blocked_urls)
 
-    keys = {"premise", "hypothesis", "claim", "text", "sentence1", "sentence2"}
+
+def read_augment(path: Path, blocked_urls: frozenset[str] = frozenset()) -> tuple[list[Example], dict[str, int]]:
+    """Aumentos com rótulo garantido por construção: peso 1,0, tratados como gold."""
+
+    return read_labeled_jsonl(path, "aug", 1.0, kind_field="kind", blocked_urls=blocked_urls)
+
+
+def load_protected(paths: list[Path]) -> tuple[set[str], list[str], dict[str, Any]]:
+    """Textos (premissa, hipótese, claim, trechos, frases de origem) que nunca podem ser treinados."""
+
+    keys = PROTECTED_KEYS
     exact: set[str] = set()
     report: dict[str, Any] = {}
 
@@ -343,12 +534,119 @@ def load_protected(paths: list[Path]) -> tuple[set[str], list[str], dict[str, An
     return exact, long_texts, report
 
 
-def is_protected(example: Example, exact: set[str], long_texts: list[str]) -> bool:
+_TRACKING_PARAM = re.compile(r"^(utm_.*|fbclid|gclid|mc_cid|mc_eid|ref|ref_src|amp|outputtype)$")
+
+
+def normalize_url(url: str) -> str:
+    """Chave de comparação da página.
+
+    Sem esquema, ``www.``, subdomínio móvel (``m.``/``mobile.``, como em
+    ``pt.m.wikipedia.org``), fragmento, codificação percentual do caminho, sufixo
+    ``/amp``, barra final e parâmetros de rastreio.
+    """
+
+    parts = urlsplit(url.strip())
+    host = parts.netloc.lower().split("@")[-1]
+    host = re.sub(r":(80|443)$", "", host)
+    host = re.sub(r"^www\.", "", host)
+    host = re.sub(r"(^|\.)(m|mobile)\.", r"\1", host)
+    path = unquote(parts.path)
+    path = re.sub(r"/amp/?$", "", path)
+    path = re.sub(r"/+$", "", path) or "/"
+    query = urlencode(
+        [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if not _TRACKING_PARAM.match(key.lower())]
+    )
+    return f"{host}{path}" + (f"?{query}" if query else "")
+
+
+def json_urls(value: Any) -> Iterable[str]:
+    """URLs http(s) normalizadas em qualquer string de um valor JSON (inclusive listas e objetos aninhados)."""
+
+    if isinstance(value, str):
+        if value.strip().startswith(("http://", "https://")):
+            yield normalize_url(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from json_urls(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from json_urls(item)
+
+
+def load_protected_urls(paths: list[Path]) -> tuple[frozenset[str], dict[str, int]]:
+    """URLs dos arquivos protegidos (``evidence_url``, ``source_url``, ``perturbation.source_url``...).
+
+    Linhas de ``--augment``/``--silver`` cuja origem (qualquer URL da linha) esteja
+    aqui são descartadas: nenhum par de treino pode vir de uma página citada pelo
+    teste, pelo dev ou pelas regressões.
+    """
+
+    urls: set[str] = set()
+    counts: dict[str, int] = {}
+    for path in paths:
+        if not path.exists():
+            continue
+        found: set[str] = set()
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    found.update(json_urls(json.loads(line)))
+        counts[str(path)] = len(found)
+        urls |= found
+    return frozenset(urls), counts
+
+
+def test_set_report(protected_report: dict[str, Any], path: Path = TEST_CLAIMS) -> dict[str, Any]:
+    """Prova no manifesto de que o teste congelado estava protegido (SHA-256 e manifesto do teste)."""
+
+    entry = protected_report.get(str(path.resolve())) or protected_report.get(str(path)) or {"present": False}
+    report: dict[str, Any] = {"path": str(path), "protected": bool(entry.get("present")), **entry}
+    manifest_path = path.parent / TEST_MANIFEST.name
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        report["manifest"] = {
+            "path": str(manifest_path),
+            "sha256": manifest.get("sha256"),
+            "frozen_at": manifest.get("frozen_at"),
+            "n": manifest.get("n"),
+        }
+        report["matches_manifest"] = entry.get("sha256") == manifest.get("sha256")
+    return report
+
+
+def phrase_form(text: str) -> str:
+    """Texto normalizado como sequência de palavras entre espaços (casamento por palavra inteira)."""
+
+    return " " + " ".join(re.findall(r"\w+", normalize(text))) + " "
+
+
+def protected_phrase_pattern(exact: Iterable[str]) -> re.Pattern[str] | None:
+    """Regex com os textos protegidos de >= ``PROTECTED_PHRASE_MIN_WORDS`` palavras.
+
+    Pega a afirmação protegida curta embutida em outro texto (ex.: "É falso que
+    vacinas causam autismo"), que a igualdade exata e a substring de 40+
+    caracteres não pegam.
+    """
+
+    phrases = {phrase_form(text) for text in exact}
+    phrases = {phrase for phrase in phrases if len(phrase.split()) >= PROTECTED_PHRASE_MIN_WORDS}
+    if not phrases:
+        return None
+    return re.compile("|".join(re.escape(phrase) for phrase in sorted(phrases, key=len, reverse=True)))
+
+
+def is_protected(
+    example: Example, exact: set[str], long_texts: list[str], phrases: re.Pattern[str] | None = None
+) -> bool:
     premise = normalize(example.premise)
     hypothesis = normalize(example.hypothesis)
     if premise in exact or hypothesis in exact:
         return True
-    return any(text in premise or text in hypothesis for text in long_texts)
+    if any(text in premise or text in hypothesis for text in long_texts):
+        return True
+    if phrases is not None:
+        return bool(phrases.search(phrase_form(example.premise)) or phrases.search(phrase_form(example.hypothesis)))
+    return False
 
 
 def split_heldout(
@@ -376,9 +674,28 @@ def split_heldout(
 def build_datasets(args: argparse.Namespace) -> dict[str, Any]:
     data_dir: Path = args.data_dir
     subsets = args.m2_subsets
-    sources_report = {"plue": prepare_plue(data_dir), "m2": prepare_m2(data_dir, subsets) if subsets else None}
+    sources_report: dict[str, Any] = {
+        "plue": prepare_plue(data_dir),
+        "m2": prepare_m2(data_dir, subsets) if subsets else None,
+        "inferbr": None if args.no_inferbr else prepare_inferbr(data_dir),
+    }
     exact, long_texts, protected_report = load_protected(args.protected)
-    log(f"textos protegidos: {len(exact)} (substring >= {PROTECTED_SUBSTRING_MIN_CHARS} chars: {len(long_texts)})")
+    phrases = protected_phrase_pattern(exact)
+    log(
+        f"textos protegidos: {len(exact)} (substring >= {PROTECTED_SUBSTRING_MIN_CHARS} chars: {len(long_texts)}; "
+        f"palavra inteira >= {PROTECTED_PHRASE_MIN_WORDS} palavras)"
+    )
+    protected_urls, url_counts = load_protected_urls(args.protected)
+    for path, count in url_counts.items():
+        protected_report.setdefault(path, {})["urls"] = count
+    test_set = test_set_report(protected_report)
+    if not test_set["protected"]:
+        raise FileNotFoundError(f"teste congelado ausente ou fora de --protected: {TEST_CLAIMS}")
+    log(
+        f"teste congelado protegido: {test_set['texts']} textos e {test_set.get('urls', 0)} URLs, "
+        f"sha256 {test_set['sha256']}; URLs protegidas no total: {len(protected_urls)}"
+        + ("" if test_set.get("matches_manifest", True) else " (DIFERENTE do test_manifest.json)")
+    )
 
     stats: dict[str, Any] = {"skipped": {}, "excluded_protected": Counter(), "excluded_dedup": Counter()}
 
@@ -396,11 +713,31 @@ def build_datasets(args: argparse.Namespace) -> dict[str, Any]:
         m2_train.extend(example for example, _ in train_rows)
         heldout.extend(example for example, _ in heldout_rows)
 
+    inferbr_train: list[Example] = []
+    heldout_inferbr: list[Example] = []
+    if not args.no_inferbr:
+        mapping = inferbr_label_map(sources_report["inferbr"]["card"])
+        for split in INFERBR_TRAIN_SPLITS:
+            rows, stats["skipped"][f"inferbr_{split}"] = read_inferbr(data_dir / "inferbr" / f"{split}.csv", "inferbr", mapping)
+            inferbr_train.extend(rows)
+        heldout_inferbr, stats["skipped"]["inferbr_test"] = read_inferbr(
+            data_dir / "inferbr" / f"{INFERBR_HELDOUT_SPLIT}.csv", "inferbr_test", mapping
+        )
+
+    augment: list[Example] = []
+    sources_report["augment"] = []
+    for path in args.augment:
+        rows, stats["skipped"][f"augment:{path.name}"] = read_augment(path, protected_urls)
+        augment.extend(rows)
+        sources_report["augment"].append(
+            {"path": str(path), "sha256": file_digest(path), "weight": 1.0, "rows": dict(Counter(item.source for item in rows))}
+        )
+
     silver: list[Example] = []
     if args.silver is not None:
         if not args.silver.exists():
             raise FileNotFoundError(f"--silver {args.silver} não existe")
-        silver, stats["skipped"]["silver"] = read_silver(args.silver, args.silver_weight)
+        silver, stats["skipped"]["silver"] = read_silver(args.silver, args.silver_weight, protected_urls)
         sources_report["silver"] = {
             "path": str(args.silver),
             "sha256": file_digest(args.silver),
@@ -410,7 +747,7 @@ def build_datasets(args: argparse.Namespace) -> dict[str, Any]:
     def drop_protected(examples: list[Example], split: str) -> list[Example]:
         kept = []
         for example in examples:
-            if is_protected(example, exact, long_texts):
+            if is_protected(example, exact, long_texts, phrases):
                 stats["excluded_protected"][f"{split}:{example.source}"] += 1
             else:
                 kept.append(example)
@@ -418,11 +755,14 @@ def build_datasets(args: argparse.Namespace) -> dict[str, Any]:
 
     dev = drop_protected(dev, "dev")
     heldout = drop_protected(heldout, "heldout")
-    candidates = drop_protected(plue_train + m2_train + silver, "train")
+    heldout_inferbr = drop_protected(heldout_inferbr, "heldout_inferbr")
+    # Ordem = prioridade na deduplicação: PLUE > 2mil7 > InferBR > aumentos > silver.
+    candidates = drop_protected(plue_train + m2_train + inferbr_train + augment + silver, "train")
 
-    # Sem vazamento: nenhum par/premissa do dev ou do hold-out no treino.
-    blocked_pairs = {pair_key(item.premise, item.hypothesis) for item in dev + heldout}
-    blocked_premises = {normalize(item.premise) for item in dev + heldout}
+    # Sem vazamento: nenhum par/premissa do dev ou dos hold-outs no treino.
+    evaluation_sets = dev + heldout + heldout_inferbr
+    blocked_pairs = {pair_key(item.premise, item.hypothesis) for item in evaluation_sets}
+    blocked_premises = {normalize(item.premise) for item in evaluation_sets}
     by_key: dict[str, list[Example]] = {}
     order: list[str] = []
     for example in candidates:
@@ -437,13 +777,13 @@ def build_datasets(args: argparse.Namespace) -> dict[str, Any]:
     train: list[Example] = []
     for key in order:
         copies = by_key[key]
-        gold_labels = {item.label for item in copies if item.source != "silver"}
+        gold_labels = {item.label for item in copies if item.source != SILVER_SOURCE}
         if len(gold_labels) > 1:
             for item in copies:
                 stats["excluded_dedup"][f"conflicting_label:{item.source}"] += 1
             continue
         if gold_labels:
-            kept = next(item for item in copies if item.source != "silver")
+            kept = next(item for item in copies if item.source != SILVER_SOURCE)
         else:
             silver_labels = {item.label for item in copies}
             if len(silver_labels) > 1:
@@ -456,7 +796,7 @@ def build_datasets(args: argparse.Namespace) -> dict[str, Any]:
                 stats["excluded_dedup"][f"duplicate:{item.source}"] += 1
         train.append(kept)
     if args.silver is not None and args.silver_weight <= 0:
-        train = [item for item in train if item.source != "silver"]
+        train = [item for item in train if item.source != SILVER_SOURCE]
 
     before_limit = len(train)
     if args.max_train_samples is not None and args.max_train_samples < len(train):
@@ -468,32 +808,43 @@ def build_datasets(args: argparse.Namespace) -> dict[str, Any]:
     if args.max_eval_samples is not None and args.max_eval_samples < len(heldout):
         chosen = sorted(random.Random(args.seed + 2).sample(range(len(heldout)), args.max_eval_samples))
         heldout = [heldout[index] for index in chosen]
+    if args.max_eval_samples is not None and args.max_eval_samples < len(heldout_inferbr):
+        chosen = sorted(random.Random(args.seed + 3).sample(range(len(heldout_inferbr)), args.max_eval_samples))
+        heldout_inferbr = [heldout_inferbr[index] for index in chosen]
 
     if not train or not dev:
         raise RuntimeError("Treino ou dev vazio após filtros")
     stats["excluded_protected"] = dict(sorted(stats["excluded_protected"].items()))
     stats["excluded_dedup"] = dict(sorted(stats["excluded_dedup"].items()))
+    train_by_source = Counter(item.source for item in train)
     return {
         "train": train,
         "dev": dev,
         "heldout": heldout,
+        "heldout_inferbr": heldout_inferbr,
         "report": {
             "sources": sources_report,
             "protected": protected_report,
+            "protected_urls": len(protected_urls),
+            "test_set": test_set,
             "filters": stats,
             "counts": {
                 "train_before_sample_limit": before_limit,
                 "train": len(train),
+                "train_by_source": dict(sorted(train_by_source.items())),
                 "dev": len(dev),
                 "heldout": len(heldout),
+                "heldout_inferbr": len(heldout_inferbr),
                 "train_labels": label_counts(train),
                 "dev_labels": label_counts(dev),
                 "heldout_labels": label_counts(heldout),
+                "heldout_inferbr_labels": label_counts(heldout_inferbr),
             },
             "digests": {
                 "train": digest_examples(train),
                 "dev": digest_examples(dev),
                 "heldout": digest_examples(heldout),
+                "heldout_inferbr": digest_examples(heldout_inferbr),
             },
         },
     }
@@ -553,14 +904,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Subconjuntos pt_* do 2mil7 (padrão: todos)",
     )
     parser.add_argument("--heldout-per-source", type=int, default=1000, help="Pares do 2mil7 por fonte para hold-out")
+    parser.add_argument(
+        "--no-inferbr",
+        action="store_true",
+        help="Não usar o InferBR (padrão: train+val no treino, test como hold-out fora da seleção)",
+    )
+    parser.add_argument(
+        "--augment",
+        type=Path,
+        action="append",
+        default=None,
+        help="JSONL de aumentos com rótulo garantido por construção (premise, hypothesis, label, kind); "
+        "peso 1,0, tratado como gold; pode repetir",
+    )
     parser.add_argument("--silver", type=Path, help="JSONL silver (premise, hypothesis, label)")
     parser.add_argument("--silver-weight", type=float, default=0.5, help="Peso do loss dos exemplos silver")
     parser.add_argument(
         "--protected",
         type=Path,
-        nargs="*",
-        default=list(DEFAULT_PROTECTED),
-        help="JSONL cujos textos são excluídos (padrão: known_regressions + dev_claims)",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="JSONL extras cujos textos (premise/hypothesis/claim/text/evidence_quote/perturbation.from) são "
+        "excluídos; somam-se aos padrões known_regressions + dev_claims + test_claims. Arquivo inexistente aborta.",
     )
     parser.add_argument("--selection", choices=("plue", "plue+heldout"), default="plue")
     parser.add_argument("--epochs", type=int, default=3)
@@ -595,7 +961,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("pad-to-multiple-of deve dividir max-length")
     args.data_dir = args.data_dir.resolve()
     args.output_dir = args.output_dir.resolve()
-    args.protected = [path.resolve() for path in args.protected]
+    extra_protected = [path.resolve() for path in args.protected or []]
+    missing = [str(path) for path in extra_protected if not path.is_file()]
+    if missing:
+        # Falha fechada: um --protected com caminho errado deixaria o teste vazar.
+        parser.error(f"--protected inexistente: {', '.join(missing)}")
+    if not TEST_CLAIMS.is_file():
+        # O teste congelado é obrigatório: treinar sem protegê-lo contaminaria a avaliação final.
+        parser.error(f"teste congelado ausente: {TEST_CLAIMS}")
+    if not TEST_NEIGHBORS.is_file():
+        # Sem a lista, as paráfrases do teste voltariam ao treino sem aviso.
+        parser.error(f"lista de vizinhos do teste ausente: {TEST_NEIGHBORS}")
+    args.protected = list(dict.fromkeys([path.resolve() for path in DEFAULT_PROTECTED] + extra_protected))
+    args.augment = [path.resolve() for path in args.augment or []]
+    missing = [str(path) for path in args.augment if not path.is_file()]
+    if missing:
+        parser.error(f"--augment inexistente: {', '.join(missing)}")
     if args.silver is not None:
         args.silver = args.silver.resolve()
     return args
@@ -626,6 +1007,8 @@ def hparams(args: argparse.Namespace) -> dict[str, Any]:
         "pad_to_multiple_of": args.pad_to_multiple_of,
         "m2_subsets": args.m2_subsets,
         "heldout_per_source": args.heldout_per_source,
+        "inferbr": not args.no_inferbr,
+        "augment_weight": 1.0 if args.augment else None,
         "silver_weight": args.silver_weight if args.silver is not None else None,
         "selection": args.selection,
         "precision": "fp32",
@@ -793,6 +1176,7 @@ def train(args: argparse.Namespace, data: dict[str, Any], manifest: dict[str, An
     train_examples: list[Example] = data["train"]
     dev_examples: list[Example] = data["dev"]
     heldout_examples: list[Example] = data["heldout"]
+    heldout_inferbr_examples: list[Example] = data.get("heldout_inferbr") or []
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, revision=args.model_revision, use_fast=True)
     model = AutoModelForSequenceClassification.from_pretrained(
@@ -869,7 +1253,7 @@ def train(args: argparse.Namespace, data: dict[str, Any], manifest: dict[str, An
     save_json(output / "training_manifest.json", manifest)
     log(
         f"device={device} train={len(train_examples):,} dev={len(dev_examples):,} heldout={len(heldout_examples):,} "
-        f"updates={planned_updates} warmup={warmup}"
+        f"heldout_inferbr={len(heldout_inferbr_examples):,} updates={planned_updates} warmup={warmup}"
     )
 
     stop_signal = {"received": None}
@@ -921,6 +1305,11 @@ def train(args: argparse.Namespace, data: dict[str, Any], manifest: dict[str, An
     def end_epoch(epoch: int) -> None:
         validation = evaluate(model, dev_examples, collator, args.batch_size * 2, device)
         heldout = evaluate(model, heldout_examples, collator, args.batch_size * 2, device) if heldout_examples else None
+        inferbr = (
+            evaluate(model, heldout_inferbr_examples, collator, args.batch_size * 2, device)
+            if heldout_inferbr_examples
+            else None
+        )
         score = validation["macro_f1"]
         if args.selection == "plue+heldout" and heldout is not None:
             score = (validation["macro_f1"] + heldout["macro_f1"]) / 2
@@ -930,6 +1319,7 @@ def train(args: argparse.Namespace, data: dict[str, Any], manifest: dict[str, An
             "selection_score": score,
             "plue_dev": validation,
             "heldout_2mil7": heldout,
+            "heldout_inferbr": inferbr,
         }
         state["history"].append(record)
         save_json(output / f"epoch_{epoch}_metrics.json", record)
@@ -937,6 +1327,7 @@ def train(args: argparse.Namespace, data: dict[str, Any], manifest: dict[str, An
             f"validação época {epoch}: PLUE macro_f1={validation['macro_f1']:.4f} acc={validation['accuracy']:.4f} "
             f"loss={validation['loss']:.4f}"
             + (f" | hold-out 2mil7 macro_f1={heldout['macro_f1']:.4f}" if heldout else "")
+            + (f" | hold-out InferBR macro_f1={inferbr['macro_f1']:.4f}" if inferbr else "")
             + "\n"
             + format_confusion(validation["confusion_rows_true_columns_predicted"])
         )
@@ -1087,6 +1478,8 @@ def main(argv: list[str] | None = None) -> int:
     log("fontes: " + json.dumps(report["sources"], ensure_ascii=False))
     log("filtros: " + json.dumps(report["filters"], ensure_ascii=False))
     write_jsonl(args.output_dir / "heldout_2mil7.jsonl", data["heldout"])
+    if data["heldout_inferbr"]:
+        write_jsonl(args.output_dir / "heldout_inferbr.jsonl", data["heldout_inferbr"])
 
     if args.prepare_only:
         if args.estimate:

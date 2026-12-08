@@ -134,7 +134,50 @@ struct ArticleExtractor: Sendable {
                                 publishedAt: parseDate(data["datePublished"] as? String ?? meta("article:published_time") ?? item.publishedDate),
                                 modifiedAt: parseDate(data["dateModified"] as? String ?? meta("article:modified_time")),
                                 provenance: useStructured ? .structuredData : .articleBody, isPartial: partial,
-                                originalSource: original)
+                                originalSource: original, claimReviews: claimReviews(in: document))
+    }
+
+    /// schema.org `ClaimReview` objects of a fact-check page, nested at any depth of the JSON-LD
+    /// (`pipeline.claim_reviews`): the reviewed claim and the agency's rating.
+    static func claimReviews(in document: Document) -> [ClaimReview] {
+        var found: [[String: Any]] = []
+        func visit(_ object: Any) {
+            if let array = object as? [Any] { array.forEach(visit); return }
+            guard let dictionary = object as? [String: Any] else { return }
+            let types = (dictionary["@type"] as? [Any]) ?? [dictionary["@type"] as Any]
+            if types.contains(where: { ($0 as? String) == "ClaimReview" }) { found.append(dictionary) }
+            for value in dictionary.values where value is [Any] || value is [String: Any] { visit(value) }
+        }
+        for script in (try? document.select("script[type='application/ld+json']").array()) ?? [] {
+            if let data = script.data().data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) { visit(object) }
+        }
+        func text(_ value: Any?) -> String {
+            switch value {
+            case let string as String: return string
+            case let number as NSNumber: return number.stringValue
+            default: return ""
+            }
+        }
+        return found.compactMap { object in
+            guard let reviewed = object["claimReviewed"] as? String,
+                  !reviewed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let rating = object["reviewRating"] as? [String: Any] ?? [:]
+            func number(_ key: String) -> Double? {
+                switch rating[key] {
+                case let value as NSNumber: return value.doubleValue
+                case let value as String: return Double(value.trimmingCharacters(in: .whitespacesAndNewlines))
+                default: return nil
+                }
+            }
+            let name = text(rating["alternateName"]).isEmpty ? text(rating["name"]) : text(rating["alternateName"])
+            return ClaimReview(claimReviewed: clip(reviewed.split(whereSeparator: \.isWhitespace).joined(separator: " "), 300),
+                               rating: clip(name, 60), value: number("ratingValue"), best: number("bestRating"),
+                               worst: number("worstRating"), date: object["datePublished"] as? String)
+        }
+    }
+
+    private static func clip(_ text: String, _ limit: Int) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.prefix(limit)))
     }
 
     static func parseDate(_ text: String?) -> Date? {
@@ -253,7 +296,7 @@ struct ArticleExtractor: Sendable {
     }
 
     /// Colapsa espaços em branco preservando as quebras de linha que separam parágrafos.
-    private static func normalize(_ text: String) -> String {
+    static func normalize(_ text: String) -> String {
         text
             .split(whereSeparator: \.isNewline)
             .map { line in

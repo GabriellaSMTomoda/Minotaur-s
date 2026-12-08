@@ -97,6 +97,23 @@ QUIZ = {
                    "quiz-84", "quiz-85", "quiz-87", "quiz-100", "quiz-115", "quiz-131", "quiz-145", "quiz-165",
                    "quiz-181", "quiz-185", "quiz-191", "quiz-192", "quiz-199"],
 }
+# Category (v4): the error rate differs by claim type, so every metric is also reported per category.
+HISTORICO = {f"dev-true-{i:02d}" for i in (5, 6, 7, 8, 15, 17, 18, 21, 22, 23, 24, 25, 29, 32, 36, 37)} | \
+    {f"dev-false-{i:02d}" for i in (4, 5, 10, 11, 14, 16, 19, 20, 24, 25, 27, 34, 35)}
+BOATO = {f"dev-false-{i:02d}" for i in (2, 3, 12, 18, 28, 29, 30, 32, 33)}  # widespread hoaxes, not swaps
+FOFOCA = {"dev-quiz-87", "dev-quiz-181", "dev-quiz-192"}  # celebrities / entertainment
+
+
+def category(r: dict) -> str:
+    if r["id"] in FOFOCA:
+        return "fofoca"
+    if r["group"] == "quiz_hoax" or r["id"] in BOATO:
+        return "boato"
+    if r["group"] == "quiz_news":
+        return "noticia_quiz"
+    return "historico" if r["id"] in HISTORICO else "trivial_atemporal"
+
+
 RELABELED = {"quiz-136": "Quiz marca CONFIRMADO, mas a fonte (gov.br Saúde com Ciência) desmente a afirmação."}
 
 
@@ -118,7 +135,7 @@ def main():
                             "reference_date": date, "source_url": q["source_url"],
                             "note": RELABELED.get(qid)})
     for r in records:
-        r.update({"origin": "dev_not_gold", "review_status": "pending_user_review", "reviewers": []})
+        r.update({"category": category(r), "origin": "dev_not_gold", "review_status": "pending_user_review", "reviewers": []})
     (DATA / "dev_claims.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
     print(len(records), "records")
 

@@ -12,10 +12,13 @@ import Foundation
 /// (RF-03.1), movido para fora da camada de UI (RF-03.6).
 /// Nesta fase a lista é estática: não editável em runtime, não atualizada remotamente (RF-03.4).
 ///
-/// **30 veículos, 31 entradas** (DT-28). O número de strings é maior que o de veículos
+/// **35 veículos, 36 entradas** (DT-28, v4). O número de strings é maior que o de veículos
 /// porque a Agência Gov é servida em `agenciagov.ebc.com.br`, que não casa por sufixo nem
 /// com `gov.br` nem com a entrada vizinha `agenciabrasil.ebc.com.br` — precisa de entrada
-/// própria. Nenhum veículo foi adicionado ou removido nesta correção.
+/// própria. A v4 acrescentou três agências de checagem (Boatos.org, E-farsas, Comprova) e duas
+/// revistas de celebridades (Caras, Contigo), depois de a extração estática ler o texto completo
+/// de amostras de cada uma (`evaluation/harness/probe_domains.py`). AFP Checamos e UOL Confere
+/// recusam o User-Agent do app (403); Quem e Extra chegam parciais (paywall).
 struct TrustedDomain {
     private init() {}
 
@@ -26,16 +29,19 @@ struct TrustedDomain {
         let editorialOrigin: String
         let specialties: Set<String>
     }
-    static let factCheckDomains = ["aosfatos.org", "www.agencialupa.org", "g1.globo.com", "estadao.com.br"]
+    static let factCheckDomains = ["aosfatos.org", "www.agencialupa.org", "g1.globo.com", "estadao.com.br",
+                                   "boatos.org", "e-farsas.com", "projetocomprova.com.br"]
     static func profile(for domain: String) -> Profile {
         let clean = domain.replacingOccurrences(of: "www.", with: "")
         let names = ["g1.globo.com": "G1", "aosfatos.org": "Aos Fatos", "agencialupa.org": "Lupa",
                      "agenciabrasil.ebc.com.br": "Agência Brasil", "bbc.com": "BBC", "who.int": "OMS",
                      "camara.leg.br": "Câmara dos Deputados", "senado.leg.br": "Senado Federal",
                      "tse.jus.br": "Tribunal Superior Eleitoral", "stf.jus.br": "Supremo Tribunal Federal",
-                     "pt.wikipedia.org": "Wikipédia"]
+                     "pt.wikipedia.org": "Wikipédia", "boatos.org": "Boatos.org", "e-farsas.com": "E-farsas",
+                     "projetocomprova.com.br": "Comprova", "caras.com.br": "Caras", "contigo.com.br": "Contigo"]
         let primary = clean.hasSuffix("gov.br") || clean.hasSuffix("leg.br") || clean.hasSuffix("jus.br") || clean == "who.int"
-        let factCheck = ["aosfatos.org", "agencialupa.org"].contains(clean)
+        let factCheck = ["aosfatos.org", "agencialupa.org", "boatos.org", "e-farsas.com",
+                         "projetocomprova.com.br"].contains(clean)
         let origin = clean.hasSuffix("globo.com") ? "grupo-globo" : clean.hasSuffix("ebc.com.br") ? "ebc" : clean
         let specialties: Set<String> = clean == "who.int" ? ["saude"] : clean == "tse.jus.br" ? ["eleicoes"] : []
         let encyclopedia = clean == "pt.wikipedia.org"
@@ -83,6 +89,11 @@ struct TrustedDomain {
         "senado.leg.br",
         "stf.jus.br",
         "tse.jus.br",
-        "who.int"
+        "who.int",
+        "boatos.org",                // v4: checagem de boatos
+        "e-farsas.com",              // v4: checagem de boatos
+        "projetocomprova.com.br",    // v4: checagem colaborativa
+        "caras.com.br",              // v4: celebridades
+        "contigo.com.br"             // v4: celebridades
     ]
 }

@@ -27,6 +27,25 @@ struct EvidenceRules: Sendable {
     var debunkedReportScore = 0.8
     var singleOriginMinimum = 0.85
     var decideMinimum = 0.6
+    /// v4: partial reads/search snippets decide only when at least this many independent origins agree.
+    var partialMinimumOrigins = 2
+    /// v4: sentence premises kept from a search snippet (articles keep `premisesPerArticle`).
+    var snippetPremises = 2
+    /// A search snippet never refutes (`snippet_refute: False`): it only supports, at partial weight.
+    var snippetRefute = false
+    /// v4: the negation must govern the claim's predicate (4 tokens before one of its terms).
+    var localNegation = true
+    /// v4: no competitor refutation from opposite extremes or ranked lists.
+    var shapeBGuards = true
+    /// v4: sentences that discuss a claim (theory, believers, refutation, appearances) never support it.
+    var discussedGuard = true
+    /// v4: encyclopedic discredit ("concepção arcaica", "pseudociência", "lenda urbana") describes a belief, not a fact.
+    var discreditGuard = true
+    /// v4: an encyclopedia page with one discrediting sentence is about the belief: none of its sentences supports.
+    var discreditPage = true
+    /// v4: "a maior capital" does not support "a capital".
+    var modifierGuard = true
+    var claimReview = ClaimReviewRules()
     func weight(for kind: TrustedDomain.Kind) -> Double {
         switch kind {
         case .encyclopedia, .primary: return 1.0
@@ -35,6 +54,22 @@ struct EvidenceRules: Sendable {
         }
     }
     static let `default` = EvidenceRules()
+}
+
+/// v4: a fact-check page's schema.org ClaimReview counts when the reviewed claim is the user's claim.
+/// Same values as `DEFAULT_POLICY["claim_review"]` in `evidence.py`.
+struct ClaimReviewRules: Sendable, Equatable {
+    var enabled = true
+    var minimumCosine = 0.75
+    var minimumEntailment = 0.5
+    var minimumCosineLexical = 0.80
+    var maximumContradiction = 0.2
+    var refute = 0.95
+    var refuteWeak = 0.85
+    var support = 0.9
+    var perArticle = 2
+    /// A matched review decides alone when fact-checkers do not disagree among themselves.
+    var dominates = true
 }
 
 /// Lexical features of the claim that every passage is checked against.
@@ -111,6 +146,17 @@ enum EvidenceScorer {
     muitas alguns algumas este esta estes estas esse essa esses essas aquele aquela nesta neste nessa nesse por fim \
     leia saiba entenda
     """.split(whereSeparator: \.isWhitespace).map(String.init))
+    /// v4: sentences that discuss a claim instead of asserting it never support it.
+    private static let discredit = try! NSRegularExpression(pattern: #"\b(concepc(ao|oes) arcaicas?|pseudocienci\w*|pseudocientific\w*|lenda urbana|mito urbano|considerad[oa]s? (um )?mito|crenca (popular|equivocada|falsa)|desacreditad[oa]s?)\b"#)
+    private static let discussed = try! NSRegularExpression(pattern: #"\b(teorias? (de|segundo a qual) que|teorias? de que|defensor(es|as) d[aeo]s?|adeptos? d[aeo]s?|refutar|rebater|desmentir|parece(m)?|aparenta(m)?)\b"#)
+    /// Opposite extremes: a competitor holding "menos populosa" does not refute "a mais populosa".
+    private static let opposites: [String: String] = [
+        "mais": "menos", "menos": "mais", "maior": "menor", "menor": "maior", "maiores": "menores", "menores": "maiores",
+        "melhor": "pior", "pior": "melhor", "primeiro": "ultimo", "primeira": "ultima", "ultimo": "primeiro", "ultima": "primeira"]
+    private static let modifiers: Set<String> = ["maior", "menor", "maiores", "menores", "mais", "menos", "melhor", "pior", "primeiro",
+                                                 "primeira", "unico", "unica", "segundo", "segunda", "terceiro", "terceira"]
+    private static let negationWords: Set<String> = ["nao", "nunca", "jamais", "nem", "nenhum", "nenhuma"]
+    private static let hedgeWords: Set<String> = ["pode", "podem", "poderia", "poderiam", "talvez"]
     private static let negation = try! NSRegularExpression(pattern: #"\b(nao|nunca|jamais|nem|nenhum|nenhuma)\b"#)
     private static let option = try! NSRegularExpression(pattern: #"^\(?[A-Ea-e1-5][).]\s"#)
     private static let number = try! NSRegularExpression(pattern: #"\b\d+(?:[.,]\d+)?\b"#)
@@ -142,7 +188,53 @@ enum EvidenceScorer {
         return keys
     }
 
+    /// `[a-z]+` / `[a-z0-9]+` tokens of folded text (the Python `re.findall` on `tu.folded`).
+    private static func asciiTokens(_ folded: String, digits: Bool) -> [String] {
+        var tokens: [String] = [], current = ""
+        for scalar in folded.unicodeScalars {
+            let isLetter = scalar.value >= 97 && scalar.value <= 122
+            let isDigit = scalar.value >= 48 && scalar.value <= 57
+            if isLetter || (digits && isDigit) { current.unicodeScalars.append(scalar) }
+            else if !current.isEmpty { tokens.append(current); current = "" }
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
+    /// `superlative_flip`: the passage holds the opposite extreme of one the claim states.
+    static func superlativeFlip(claim foldedClaim: String, text foldedText: String) -> Bool {
+        let claimTokens = Set(asciiTokens(foldedClaim, digits: false)), textTokens = Set(asciiTokens(foldedText, digits: false))
+        return opposites.contains { word, opposite in
+            claimTokens.contains(word) && textTokens.contains(opposite) && !claimTokens.contains(opposite) && !textTokens.contains(word)
+        }
+    }
+
+    /// `inserted_modifier`: the passage qualifies the claim's predicate with a superlative/ordinal the claim lacks.
+    static func insertedModifier(claim foldedClaim: String, text foldedText: String, features: ClaimFeatures, window: Int = 2) -> Bool {
+        let claimTokens = Set(asciiTokens(foldedClaim, digits: false))
+        let tokens = asciiTokens(foldedText, digits: true)
+        let stems = Set(features.nonNameTerms.map(stem))
+        for (index, token) in tokens.enumerated() where stems.contains(stem(token)) {
+            let near = tokens[max(0, index - window)..<index] + tokens[(index + 1)..<min(tokens.count, index + 1 + window)]
+            if near.contains(where: { modifiers.contains($0) && !claimTokens.contains($0) }) { return true }
+        }
+        return false
+    }
+
+    /// `local_negation`: a negation within `window` tokens before one of the claim's non-name terms or anchors,
+    /// not hedged ("pode não ser"). A "não" elsewhere in the sentence does not deny the claim.
+    static func localNegation(_ features: ClaimFeatures, in foldedText: String, window: Int = 4) -> Bool {
+        let tokens = asciiTokens(foldedText, digits: true)
+        let stems = Set((features.nonNameTerms + features.anchors).map(stem))
+        for (index, token) in tokens.enumerated() where negationWords.contains(token) {
+            if index > 0 && hedgeWords.contains(tokens[index - 1]) { continue }
+            if tokens[(index + 1)..<min(tokens.count, index + 1 + window)].contains(where: { stems.contains(stem($0)) }) { return true }
+        }
+        return false
+    }
+
     static func debunks(_ text: String) -> Bool { contains(debunk, ClaimAnalyzer.folded(text)) }
+    static func discredits(_ text: String) -> Bool { contains(discredit, ClaimAnalyzer.folded(text)) }
     static func negates(_ text: String) -> Bool { contains(negation, ClaimAnalyzer.folded(text)) }
 
     static func cleanPremise(_ text: String) -> String {
@@ -218,16 +310,21 @@ enum EvidenceScorer {
         let numbersPresent = features.numbers.allSatisfy(passageNumbers.contains)
         let debunks = contains(debunk, folded)
         let reported = contains(reportedClaim, folded)
+        let discussedText = (rules.discussedGuard && contains(discussed, folded)) || (rules.discreditGuard && contains(discredit, folded))
         let foldedClaim = ClaimAnalyzer.folded(features.text)
         let rankMismatch = contains(superlative, foldedClaim) && !contains(ranked, foldedClaim) && contains(ranked, folded)
-        let negated = contains(negation, folded) && !contains(negation, ClaimAnalyzer.folded(features.text))
+        let negatedText = rules.localNegation ? localNegation(features, in: folded) : contains(negation, folded)
+        let negated = negatedText && !contains(negation, foldedClaim)
         var result = PassageScore(coverage: cover, names: names, reported: reported)
 
         if p.entailment >= rules.supportMinimumProbability, p.entailment - p.contradiction >= rules.supportMinimumMargin,
            cover >= rules.supportMinimumCoverage, names == 1, numbersPresent,
            anchors > 0 || p.entailment >= rules.supportWithoutAnchorProbability {
             if debunks { result.reasons.append("support_blocked_debunk") }
-            else if reported { result.reasons.append("support_blocked_reported") }
+            else if reported || discussedText { result.reasons.append("support_blocked_reported") }
+            else if rules.modifierGuard && insertedModifier(claim: foldedClaim, text: folded, features: features) {
+                result.reasons.append("support_blocked_modifier")
+            }
             else if rankMismatch { result.reasons.append("support_blocked_ranked") }
             else { result.support = p.entailment }
         }
@@ -238,6 +335,7 @@ enum EvidenceScorer {
             && (subjectFirst(features, in: text) || negated)) || directDenial
         let samePredicate = names < 1 && numbersPresent && !features.nonNameTerms.isEmpty && nonName == 1
             && !competitorNames(text, names: features.names).isEmpty
+            && !(rules.shapeBGuards && (superlativeFlip(claim: foldedClaim, text: folded) || contains(ranked, folded)))
         let nliRefutes = p.contradiction >= rules.refuteMinimumProbability
             && p.contradiction - p.entailment >= rules.refuteMinimumMargin
             && passage.similarity >= rules.refuteMinimumSimilarity

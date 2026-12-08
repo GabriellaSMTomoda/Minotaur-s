@@ -1,0 +1,28 @@
+{
+ "file": "test_claims.jsonl",
+ "sha256": "9fbac1ee908ca2680d0c70720f9116f40003165457c494561e9925f907efbb89",
+ "frozen_at": "2026-12-07",
+ "n": 126,
+ "counts": {
+  "boato/CONFIRMADO": 6,
+  "boato/CONTRADITO": 14,
+  "fofoca/CONFIRMADO": 10,
+  "fofoca/CONTRADITO": 10,
+  "historico/CONFIRMADO": 10,
+  "historico/CONTRADITO": 10,
+  "noticia_atual/CONFIRMADO": 10,
+  "noticia_atual/CONTRADITO": 10,
+  "noticia_quiz/CONFIRMADO": 8,
+  "noticia_quiz/CONTRADITO": 8,
+  "sem_resposta/SEM_INFORMACAO": 10,
+  "trivial_atemporal/CONFIRMADO": 10,
+  "trivial_atemporal/CONTRADITO": 10
+ },
+ "gold": false,
+ "labels": "agent_drafted, sem revisão humana: verdadeiras por introdução da Wikipédia PT, manchete de veículo ou veredito publicado por agência; falsas por troca determinística de um elemento (perturbation) ou veredito de agência. Cada item tem evidence_url e evidence_quote (≤300 caracteres).",
+ "rules": [
+  "Nenhuma regra, limiar ou modelo é ajustado olhando este conjunto.",
+  "Avaliação só com `run_dev.py ... --split test --final`: uma vez na linha de base v3 e uma vez no fim (FINAL_RUNS.jsonl).",
+  "Textos, URLs e frases de origem (perturbation.from) ficam protegidos no treino do NLI (DEFAULT_PROTECTED)."
+ ]
+}

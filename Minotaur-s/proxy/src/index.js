@@ -8,11 +8,25 @@ ON CONFLICT(period) DO UPDATE SET
  evaluation = evaluation + excluded.evaluation,
  burst = CASE WHEN minute = excluded.minute THEN burst + 1 ELSE 1 END,
  minute = excluded.minute
-WHERE production + excluded.production <= 800
- AND evaluation + excluded.evaluation <= 200
- AND production + evaluation + 1 <= 1000
+WHERE production + excluded.production <= ?5
+ AND evaluation + excluded.evaluation <= ?6
+ AND production + evaluation + 1 <= ?7
  AND (minute <> excluded.minute OR burst < 30)
 RETURNING production, evaluation`;
+
+// Monthly lanes. Defaults 800 production + 200 evaluation; an operator may move credits between lanes with
+// the PRODUCTION_CAP/EVALUATION_CAP vars, but never beyond the provider's free plan (1,000/month).
+export const PLAN_CAP = 1000;
+export function budgetCaps(env = {}) {
+  const read = (value, fallback) => {
+    const n = Number.parseInt(value ?? "", 10);
+    return Number.isInteger(n) && n >= 0 ? n : fallback;
+  };
+  const production = read(env.PRODUCTION_CAP, 800);
+  const evaluation = read(env.EVALUATION_CAP, 200);
+  if (production + evaluation > PLAN_CAP) return { production: 800, evaluation: 200, total: PLAN_CAP };
+  return { production, evaluation, total: PLAN_CAP };
+}
 
 function json(status, code, message, headers = {}) {
   return new Response(JSON.stringify({ detail: { code, error: message } }), {
@@ -69,11 +83,23 @@ async function readQuery(request, env) {
 // Wikipedia PT: free, no API key, never touches the Tavily D1 budget.
 const WIKI_API = `https://${WIKIPEDIA_HOST}/w/api.php`;
 const WIKI_PAGES = 2;
-const WIKI_RAW_CHARS = 6000;
+const WIKI_RAW_CHARS = 2500; // lead section only (`exintro`)
 const WIKI_CONTENT_CHARS = 2000; // within the ~2,200-char snippet size the app already expects in `content`
 const WIKI_BURST = 30;
-// Wikimedia requires an identifying User-Agent. Generic project name only: no e-mail, account or device data.
-export const WIKI_USER_AGENT = "FatoOuFarsa-Verificador/1.0 (proxy educacional de checagem; sem dados de usuarios)";
+// Wikimedia User-Agent policy: client name/version plus contact. The contact is the project's public
+// repository; no e-mail, account or device data.
+export const WIKI_USER_AGENT = "FatoOuFarsa-Verificador/1.0 (https://github.com/GabriellaSMTomoda/Minotaur-s; proxy educacional de checagem; sem dados de usuarios)";
+
+// Google Fact Check Tools: ClaimReview markup published by fact-checking agencies. The API key is a
+// Worker secret sent only in a header; this route never touches Tavily or the D1 budget.
+const FACTCHECK_API = "https://factchecktools.googleapis.com/v1alpha1/claims:search";
+const FACTCHECK_PAGE_SIZE = 10; // claims per upstream page; each claim may carry several reviews
+const FACTCHECK_RESULTS = 10; // claim × review pairs returned
+const FACTCHECK_BURST = 30;
+const FACTCHECK_URL_CHARS = 2048; // longer review URLs are dropped, never cut
+// Caps in code points, cut at a word boundary when possible.
+const FACTCHECK_CHARS = { claim: 500, title: 300, rating: 80, claimant: 200, publisher: 200, publisher_site: 200, language: 35 };
+const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/;
 
 /** Truncate by code points, backing off to the last whitespace so words are not cut. */
 function truncate(text, limit) {
@@ -113,11 +139,11 @@ async function wikiQuery(fetchImpl, params, signal) {
 async function searchWikipedia(fetchImpl, query, signal) {
   const search = await wikiQuery(fetchImpl, { list: "search", srsearch: query, srlimit: "3", srnamespace: "0", srprop: "" }, signal);
   const hits = (search?.query?.search ?? []).filter(hit => Number.isInteger(hit?.pageid)).slice(0, WIKI_PAGES);
-  // One request per page: TextExtracts returns a single full-text extract per request unless
-  // `exintro` is set, and MediaWiki booleans are true when present with any value (even "0"),
-  // so `exintro` is omitted entirely to get the whole article.
+  // One request per page. `exintro` keeps only the lead section (text before the first heading).
+  // MediaWiki booleans are true whenever present, whatever the value (even "0"): to get whole
+  // articles again, remove the parameter instead of setting it to "0".
   const pages = await Promise.all(hits.map(hit => wikiQuery(fetchImpl, {
-    prop: "extracts|info|pageprops", explaintext: "1", exsectionformat: "plain", inprop: "url",
+    prop: "extracts|info|pageprops", exintro: "1", explaintext: "1", exsectionformat: "plain", inprop: "url",
     ppprop: "disambiguation", pageids: String(hit.pageid),
   }, signal).then(data => (data?.query?.pages ?? []).find(page => page?.pageid === hit.pageid))));
   const results = [];
@@ -132,15 +158,89 @@ async function searchWikipedia(fetchImpl, query, signal) {
   return results;
 }
 
-export function createWorker({ fetchImpl = fetch, now = () => new Date(), wikiTimeoutMs = 4000 } = {}) {
-  // Per-isolate burst window for /wiki (no D1, no content): cheap, but not a global cap.
-  const wikiBursts = new Map();
-  const takeWikiBurst = (lane, minute) => {
-    const entry = wikiBursts.get(lane);
-    if (!entry || entry.minute !== minute) { wikiBursts.set(lane, { minute, count: 1 }); return true; }
-    if (entry.count >= WIKI_BURST) return false;
+/** Single-line text capped by code points, or null when absent or blank. */
+function cleanText(value, limit) {
+  if (typeof value !== "string") return null;
+  const text = value.replace(/\s+/g, " ").trim();
+  return text ? truncate(text, limit) : null;
+}
+
+/** RFC 3339 date or date-time re-serialized as UTC `YYYY-MM-DDTHH:MM:SSZ`, or null. */
+function cleanDate(value) {
+  const match = typeof value === "string" ? DATE_PATTERN.exec(value) : null;
+  if (!match) return null;
+  const time = Date.parse(value);
+  // Date.parse rolls impossible days over (2020-02-30 becomes 03-01): the written day must exist.
+  const day = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  if (Number.isNaN(time) || day.getUTCMonth() !== Number(match[2]) - 1 || day.getUTCDate() !== Number(match[3])) return null;
+  return new Date(time).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/** Re-serialized https URL without credentials, or null. */
+function cleanURL(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "https:" || !url.hostname || url.username || url.password) return null;
+    return url.href.length <= FACTCHECK_URL_CHARS ? url.href : null;
+  } catch { return null; }
+}
+
+/** One item per claims[] × claimReview[] pair with an https review URL, in Google's order. */
+function normalizeClaims(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("upstream_shape");
+  if (data.claims === undefined) return []; // Google omits `claims` when nothing matches
+  if (!Array.isArray(data.claims)) throw new Error("upstream_shape");
+  const results = [];
+  for (const claim of data.claims) {
+    if (!claim || typeof claim !== "object" || !Array.isArray(claim.claimReview)) continue;
+    for (const review of claim.claimReview) {
+      const url = cleanURL(review?.url);
+      if (!url) continue;
+      results.push({
+        claim: cleanText(claim.text, FACTCHECK_CHARS.claim),
+        claimant: cleanText(claim.claimant, FACTCHECK_CHARS.claimant),
+        claim_date: cleanDate(claim.claimDate),
+        publisher: cleanText(review.publisher?.name, FACTCHECK_CHARS.publisher),
+        publisher_site: cleanText(review.publisher?.site, FACTCHECK_CHARS.publisher_site)?.toLowerCase() ?? null,
+        url,
+        title: cleanText(review.title, FACTCHECK_CHARS.title),
+        rating: cleanText(review.textualRating, FACTCHECK_CHARS.rating),
+        review_date: cleanDate(review.reviewDate),
+        language: cleanText(review.languageCode, FACTCHECK_CHARS.language),
+      });
+      if (results.length === FACTCHECK_RESULTS) return results;
+    }
+  }
+  return results;
+}
+
+async function searchFactChecks(fetchImpl, query, apiKey, signal) {
+  const url = new URL(FACTCHECK_API);
+  url.searchParams.set("query", query);
+  url.searchParams.set("languageCode", "pt");
+  url.searchParams.set("pageSize", String(FACTCHECK_PAGE_SIZE));
+  // Key only in the header: URLs end up in upstream logs and error reports. No client headers are forwarded.
+  const response = await fetchImpl(url.toString(), { headers: { "X-Goog-Api-Key": apiKey, Accept: "application/json" }, signal });
+  if (!response.ok) throw new Error("upstream_status");
+  return normalizeClaims(await response.json());
+}
+
+/** Per-isolate, per-lane window of `limit` calls per minute (no D1, no content): cheap, but not a global cap. */
+function burstLimiter(limit) {
+  const lanes = new Map();
+  return (lane, minute) => {
+    const entry = lanes.get(lane);
+    if (!entry || entry.minute !== minute) { lanes.set(lane, { minute, count: 1 }); return true; }
+    if (entry.count >= limit) return false;
     entry.count++; return true;
   };
+}
+
+export function createWorker({ fetchImpl = fetch, now = () => new Date(), wikiTimeoutMs = 4000, factcheckTimeoutMs = 4000 } = {}) {
+  // Each free route has its own window, so one cannot starve the other.
+  const takeWikiBurst = burstLimiter(WIKI_BURST);
+  const takeFactCheckBurst = burstLimiter(FACTCHECK_BURST);
   return {
     async fetch(request, env) {
       // Read-only operator check for reconciliation; never exposes the Tavily secret,
@@ -165,7 +265,27 @@ export function createWorker({ fetchImpl = fetch, now = () => new Date(), wikiTi
         } catch { return json(503, "usage_unavailable", "Usage is temporarily unavailable."); }
       }
       if (request.method !== "POST") return json(405, "method_not_allowed", "Use POST.");
-      if (new URL(request.url).pathname === "/wiki") {
+      const path = new URL(request.url).pathname;
+      if (path === "/factcheck") {
+        if (!env.FACTCHECK_API_KEY) return json(503, "configuration", "Fact check is not configured.");
+        const parsed = await readQuery(request, env);
+        if (parsed instanceof Response) return parsed;
+        if (!takeFactCheckBurst(parsed.evaluation ? "evaluation" : "production", Math.floor(now().getTime() / 60000))) {
+          return json(429, "rate_limited", "Please wait before searching again.", { "Retry-After": "60" });
+        }
+        try {
+          const results = await searchFactChecks(fetchImpl, parsed.query, env.FACTCHECK_API_KEY,
+            AbortSignal.any([request.signal, AbortSignal.timeout(factcheckTimeoutMs)]));
+          return Response.json({ query: parsed.query, results }, { headers: { "Cache-Control": "no-store" } });
+        } catch (error) {
+          return error?.name === "TimeoutError" ? json(504, "upstream_timeout", "Fact check request timed out.")
+                                                : json(502, "upstream_failed", "Fact check request failed.");
+        }
+      }
+      // The encyclopedia stays off until it measures without new critical errors (spike 16): a disabled
+      // route answers like an unknown one, which the app reads as "no encyclopedia".
+      if (path === "/wiki" && env.WIKI_ENABLED !== "true") return json(404, "not_found", "Not found.");
+      if (path === "/wiki") {
         const parsed = await readQuery(request, env);
         if (parsed instanceof Response) return parsed;
         if (!takeWikiBurst(parsed.evaluation ? "evaluation" : "production", Math.floor(now().getTime() / 60000))) {
@@ -179,6 +299,9 @@ export function createWorker({ fetchImpl = fetch, now = () => new Date(), wikiTi
                                                 : json(502, "upstream_failed", "Encyclopedia request failed.");
         }
       }
+      // Search lives only at the root: any other path (an old app calling a route this Worker does not
+      // serve) must never spend a Tavily credit.
+      if (path !== "/") return json(404, "not_found", "Not found.");
       if (!env.TAVILY_API_KEY || !env.SEARCH_BUDGET) return json(503, "configuration", "Search is not configured.");
       const parsed = await readQuery(request, env);
       if (parsed instanceof Response) return parsed;
@@ -187,15 +310,18 @@ export function createWorker({ fetchImpl = fetch, now = () => new Date(), wikiTi
       // Calendar-month UTC; changing the reset requires reconciling the provider cycle.
       const period = date.toISOString().slice(0, 7);
       const minute = Math.floor(date.getTime() / 60000);
+      const caps = budgetCaps(env);
       let reserved;
       try {
-        reserved = await env.SEARCH_BUDGET.prepare(RESERVE_SQL).bind(period, evaluation ? 0 : 1, evaluation ? 1 : 0, minute).first();
+        reserved = await env.SEARCH_BUDGET.prepare(RESERVE_SQL)
+          .bind(period, evaluation ? 0 : 1, evaluation ? 1 : 0, minute, caps.production, caps.evaluation, caps.total).first();
       } catch { return json(503, "budget_unavailable", "Search budget is temporarily unavailable."); }
       if (!reserved) {
         let row;
         try { row = await env.SEARCH_BUDGET.prepare("SELECT production, evaluation FROM search_budget WHERE period = ?").bind(period).first(); }
         catch { return json(503, "budget_unavailable", "Search budget is temporarily unavailable."); }
-        const quota = row && (evaluation ? row.evaluation >= 200 : row.production >= 800);
+        const quota = row && (evaluation ? row.evaluation >= caps.evaluation : row.production >= caps.production
+          || row.production + row.evaluation >= caps.total);
         return quota ? json(429, "quota_exceeded", "Monthly free search budget exhausted.")
                      : json(429, "rate_limited", "Please wait before searching again.", { "Retry-After": "60" });
       }

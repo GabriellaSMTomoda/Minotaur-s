@@ -114,12 +114,35 @@ struct VerificationPipeline {
         }
         onProgress(.analyzing)
         let features = ClaimFeatures(claim: context.text, rarity: embeddings.termRarity)
-        let sources = try analyze(context: context, articles: collected.articles, budget: budget, features: features)
+        let articles = collected.articles + Self.snippetArticles(from: collected, claim: context.text)
+        let sources = try analyze(context: context, articles: articles, budget: budget, features: features)
         try Task.checkCancellation()
         return makeResult(context: context, sources: sources, collection: collected, budget: budget)
     }
 
-    private struct Collection {
+    /// Up to 8 Tavily results that were not read, as partial support-only sources (`pipeline.snippet_article`,
+    /// `run_dev --snippets 8`): same ranking used to pick what to read, allowlisted domain, >= 80 characters.
+    static let maximumSnippets = 8
+    static let minimumSnippetCharacters = 80
+    fileprivate static func snippetArticles(from collection: Collection, claim: String) -> [ExtractedArticle] {
+        var read = Set<String>()
+        for article in collection.articles {
+            read.insert(HybridRetrieval.canonicalURL(article.finalURL)); read.insert(HybridRetrieval.canonicalURL(article.item.url))
+        }
+        var extra: [ExtractedArticle] = []
+        for item in HybridRetrieval.rankArticles(collection.items, claim: claim) {
+            guard extra.count < maximumSnippets else { break }
+            guard !read.contains(HybridRetrieval.canonicalURL(item.url)), item.resolvedURL.map(AllowlistFilter.isAllowed) == true else { continue }
+            let text = ArticleExtractor.normalize(item.content)
+            guard text.count >= minimumSnippetCharacters else { continue }
+            extra.append(ExtractedArticle(item: item, text: text, finalURL: item.url, title: item.title,
+                                          publishedAt: ArticleExtractor.parseDate(item.publishedDate),
+                                          provenance: .searchSnippet, isPartial: true))
+        }
+        return extra
+    }
+
+    fileprivate struct Collection {
         var items: [SearchResultItem] = []
         var articles: [ExtractedArticle] = []
     }
@@ -258,34 +281,53 @@ struct VerificationPipeline {
                                         stance: copy.stance, provenance: article.provenance, isPartial: article.isPartial,
                                         publishedAt: article.publishedAt, temporalAlignment: copy.temporalAlignment,
                                         originGroup: copy.originGroup, duplicateOf: copy.url, evidence: copy.evidence,
-                                        reason: "Republicação ou conteúdo equivalente a outra matéria analisada.")
+                                        reason: "Republicação ou conteúdo equivalente a outra matéria analisada.",
+                                        claimReviews: copy.claimReviews)
                     sources.append(copy)
                     continue
                 }
+                // ClaimReview first: the fact-checker's published verdict is the cheapest, most direct evidence,
+                // and it spends the shared 48-pair budget before the passages do.
+                let reviews = try reviewEvidence(of: article, claim: context.text, claimVector: claimVector, budget: budget)
+                var label: NLIService.ArticleLabel?
                 let premiseBudget = 509 - nli.tokenCount(context.text)
                 let nliChunker = TextChunker(maxTokens: premiseBudget, estimateTokens: nli.tokenCount)
                 let windows = ChunkQualityFilter.keeping(TextChunker(maxTokens: 126, estimateTokens: embeddings.tokenCount)
                     .chunks(from: article.text).flatMap { nliChunker.chunks(from: $0) })
-                guard !windows.isEmpty else { continue }
-                let selected = try embeddings.selectTopChunks(claim: context.text, chunks: windows, claimVector: claimVector, budget: budget)
-                guard !selected.isEmpty else { continue }
-                let premises = try sentencePremises(selected, in: windows, title: article.title ?? article.item.title,
-                                                    claim: context.text, claimVector: claimVector, budget: budget)
-                    ?? expand(selected, in: windows, claim: context.text)
-                guard var label = try nli.classify(claim: context.text, chunks: premises, budget: budget) else { continue }
-                label = Self.relabel(label, features: features)
-                let alignment = context.alignment(publishedAt: article.publishedAt, text: label.evidence.map(\.text).joined(separator: " ") + " " + label.excerpt)
+                if !windows.isEmpty {
+                    let selected = try embeddings.selectTopChunks(claim: context.text, chunks: windows, claimVector: claimVector, budget: budget)
+                    if !selected.isEmpty {
+                        let limit = article.provenance == .searchSnippet ? EvidenceRules.default.snippetPremises
+                            : EvidenceRules.default.premisesPerArticle
+                        let premises = try sentencePremises(selected, in: windows, title: article.title ?? article.item.title,
+                                                            claim: context.text, claimVector: claimVector, budget: budget, limit: limit)
+                            ?? expand(selected, in: windows, claim: context.text)
+                        if var classified = try nli.classify(claim: context.text, chunks: premises, budget: budget) {
+                            classified = Self.relabel(classified, features: features)
+                            label = classified
+                        }
+                    }
+                }
+                guard label != nil || !reviews.isEmpty else { continue }
+                let passages = label?.evidence ?? []
+                let alignment = context.alignment(publishedAt: article.publishedAt,
+                                                  text: label.map { $0.evidence.map(\.text).joined(separator: " ") + " " + $0.excerpt }
+                                                    ?? String(article.text.prefix(2000)))
                 if article.isPartial { budget.record(.partialContent) }
                 if alignment == .unknown { budget.record(.temporalUncertainty) }
                 if alignment == .incompatible { budget.record(.temporalMismatch) }
                 let sourceDomain = domain(article.item)
                 let origin = article.originalSource.map(HybridRetrieval.canonicalURL)
                     ?? TrustedDomain.profile(for: sourceDomain == "gov.br" ? URL(string: article.finalURL)?.host ?? sourceDomain : sourceDomain).editorialOrigin
-                let source = SourceResult(url: article.finalURL, domain: sourceDomain, title: article.title ?? article.item.title,
-                                          label: label.label, confidence: label.confidence, similarity: label.similarity, excerpt: label.excerpt,
-                                          stance: label.stance, provenance: article.provenance, isPartial: article.isPartial,
-                                          publishedAt: article.publishedAt, temporalAlignment: alignment, originGroup: origin, evidence: label.evidence,
-                                          reason: article.isPartial ? "Conteúdo parcial: usado apenas como reforço." : alignment != .compatible ? "O período da evidência não pôde ser confirmado." : nil)
+                let title = article.title ?? article.item.title
+                let source = SourceResult(url: article.finalURL, domain: sourceDomain, title: title,
+                                          label: label?.label ?? .neutral, confidence: label?.confidence ?? 0,
+                                          similarity: label?.similarity ?? reviews.map(\.cosine).max() ?? 0,
+                                          excerpt: label?.excerpt ?? title,
+                                          stance: label == nil ? SourceStance.insufficient : label?.stance, provenance: article.provenance, isPartial: article.isPartial,
+                                          publishedAt: article.publishedAt, temporalAlignment: alignment, originGroup: origin, evidence: passages,
+                                          reason: article.isPartial ? "Conteúdo parcial: usado apenas como reforço." : alignment != .compatible ? "O período da evidência não pôde ser confirmado." : nil,
+                                          claimReviews: reviews)
                 sources.append(source); previous.append((article, source))
             }
         } catch let error as VerificationError where error == .deadlineExceeded || error == .inferenceBudgetExceeded {
@@ -297,11 +339,30 @@ struct VerificationPipeline {
         return sources
     }
 
+    /// Up to `claimReview.perArticle` ClaimReviews of a read page (never a snippet): embedding cosine against the
+    /// claim and NLI with premise = reviewed claim, hypothesis = the user's claim. Counts against the pair budget.
+    private func reviewEvidence(of article: ExtractedArticle, claim: String, claimVector: [Float]?,
+                                budget: VerificationBudget) throws -> [ReviewEvidence] {
+        let rules = EvidenceRules.default.claimReview
+        guard rules.enabled, article.provenance != .searchSnippet, let claimVector else { return [] }
+        var out: [ReviewEvidence] = []
+        for review in article.claimReviews.prefix(rules.perArticle) {
+            guard budget.nliPairs < VerificationBudget.maximumPairs else { break }
+            guard let cosine = try embeddings.similarities(of: [review.claimReviewed], claimVector: claimVector, budget: budget)?.first,
+                  let label = try nli.classify(claim: claim, chunks: [EmbeddingService.ScoredChunk(text: review.claimReviewed, similarity: cosine)],
+                                               budget: budget),
+                  let probabilities = label.evidence.first?.probabilities else { continue }
+            out.append(ReviewEvidence(review: review, cosine: cosine, probabilities: probabilities))
+        }
+        return out
+    }
+
     /// Short, single-assertion premises: the NLI model was trained on sentence pairs, and long
     /// windows mix facts. Candidates are the title plus the sentences of the selected windows
     /// (and the window right after each, where rebuttals often follow a quoted claim).
     private func sentencePremises(_ selected: [EmbeddingService.ScoredChunk], in windows: [String], title: String,
-                                  claim: String, claimVector: [Float]?, budget: VerificationBudget) throws -> [EmbeddingService.ScoredChunk]? {
+                                  claim: String, claimVector: [Float]?, budget: VerificationBudget,
+                                  limit: Int) throws -> [EmbeddingService.ScoredChunk]? {
         guard let claimVector else { return nil }
         let rules = EvidenceRules.default
         var indices = Set<Int>()
@@ -327,7 +388,7 @@ struct VerificationPipeline {
         let ranked = candidates.indices
             .filter { similarities[$0] >= rules.minimumSentenceSimilarity || lexical[$0] > 0 }
             .sorted { similarities[$0] + 0.05 * min(lexical[$0], 6) > similarities[$1] + 0.05 * min(lexical[$1], 6) }
-            .prefix(rules.premisesPerArticle)
+            .prefix(min(limit, max(0, VerificationBudget.maximumPairs - budget.nliPairs)))
         return ranked.map { EmbeddingService.ScoredChunk(text: candidates[$0], similarity: similarities[$0]) }
     }
 
@@ -373,12 +434,13 @@ struct VerificationPipeline {
     }
     private func makeResult(context: ClaimContext, sources: [SourceResult], collection: Collection, budget: VerificationBudget) -> VerificationResult {
         let features = ClaimFeatures(claim: context.text, rarity: embeddings.termRarity)
+        let decision = VerdictAggregator.decide(sources, features: features, temporalKind: context.temporalKind)
+        let sources = VerdictAggregator.applyingReviewExcerpts(sources, decision: decision)
         var result = VerificationResult(id: UUID(), claim: context.text, createdAt: context.referenceDate,
-                                        verdict: sources.isEmpty && !collection.items.isEmpty ? .semInformacao
-                                            : VerdictAggregator.verdict(for: sources, features: features, temporalKind: context.temporalKind),
+                                        verdict: sources.isEmpty && !collection.items.isEmpty ? .semInformacao : decision.verdict,
                                         consultedDomains: search.consultedDomains, sources: sources, context: context)
         if !EvidencePolicy.current.calibrated && !sources.allSatisfy({ $0.provenance == .reviewedCatalog }) { budget.record(.uncalibratedPolicy) }
-        let contributing = VerdictAggregator.contributingURLs(sources, features: features, temporalKind: context.temporalKind)
+        let contributing = VerdictAggregator.contributingURLs(decision)
         result.diagnostics = VerificationDiagnostics(foundArticles: collection.items.count, readArticles: collection.articles.count,
                                                     usedSources: contributing.count,
                                                     independentOrigins: Set(sources.filter { contributing.contains($0.url) }.map(\.originGroup)).count,

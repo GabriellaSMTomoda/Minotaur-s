@@ -20,7 +20,10 @@ def wiki_query(claim: str) -> list[str]:
     return [q for q in out if q][:2]
 
 
-def collect_wiki(ctx: dict, pages: int = 2) -> list[dict]:
+def collect_wiki(ctx: dict, pages: int = 2, intro: bool = False) -> list[dict]:
+    """`intro=True` mirrors the deployed `/wiki` route: lead section only (`exintro`, the text before the first
+    heading, which the plain full extract marks with a blank-line triple), at most 2,500 characters. It reuses
+    the cached full extracts, so it needs no network."""
     ids: list[int] = []
     for q in wiki_query(ctx["text"]):
         res = netcache.wiki(API, {"action": "query", "list": "search", "srsearch": q, "srlimit": 3,
@@ -41,7 +44,7 @@ def collect_wiki(ctx: dict, pages: int = 2) -> list[dict]:
         page = res.get("query", {}).get("pages", {}).get(str(pid))
         if not page or not page.get("extract"):
             continue
-        text = page["extract"][:20000]
+        text = page["extract"].split("\n\n\n", 1)[0][:2500] if intro else page["extract"][:20000]
         text = "\n".join(l.strip() for l in text.splitlines() if len(l.strip()) > 30)
         out.append({"url": page["fullurl"], "final_url": page["fullurl"], "title": page["title"], "text": text,
                     "published": None, "provenance": "articleBody", "partial": False, "canonical": page["fullurl"],
